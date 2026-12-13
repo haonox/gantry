@@ -33,6 +33,6 @@ end
 if delay > 0 then
     schedule(id, now + delay, 'scheduled')
 else
-    push_ready(id)
+    push_ready(id, now)
 end
 return {'created', id}

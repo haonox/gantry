@@ -40,7 +40,7 @@ if state == 'completed' then
     terminal(id, now)
     forget(id)
 elseif state == 'ready' then
-    push_ready(id)
+    push_ready(id, now)
 elseif state == 'dead' then
     archive(id, now, reason)
 else

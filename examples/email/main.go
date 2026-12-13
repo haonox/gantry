@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/haonox/gantry"
@@ -37,7 +38,7 @@ func main() {
 }
 
 func run(args []string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	addr := os.Getenv("REDIS_ADDR")
 	if addr == "" {
@@ -65,6 +66,23 @@ func run(args []string) error {
 			IdempotencyKey: "receipt/" + order,
 			Delay:          time.Second,
 		})
+	case len(args) == 2 && args[0] == "stats" && (args[1] == "mail" || args[1] == "urgent"):
+		q := client.Queue(args[1])
+		query, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		st, err := q.Stats(query)
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", q.Name(), err)
+		}
+		log.Printf("queue=%s ready=%d scheduled=%d retrying=%d leased=%d running=%d dead=%d",
+			q.Name(), st.Ready, st.Scheduled, st.Retrying, st.Leased, st.Running, st.Dead)
+		log.Printf("ready_age=%s due=%d lag=%s expired_leases=%d dead_age=%s",
+			st.OldestReadyAge, st.Due, st.DueLag, st.ExpiredLeases, st.OldestDeadAge)
+		// Example alert thresholds. Monitoring does not claim or discard jobs.
+		if st.OldestReadyAge > time.Minute || st.DueLag > time.Minute || st.ExpiredLeases > 0 || st.Dead >= 100 {
+			log.Print("check queue capacity and worker health")
+		}
+		return nil
 	case len(args) == 2 && args[0] == "worker" && (args[1] == "mail" || args[1] == "urgent"):
 		w, err := gantry.NewWorker(client.Queue(args[1]), gantry.WorkerOptions{Concurrency: 4},
 			welcome.Handle(func(_ context.Context, j gantry.Job[Welcome]) error {
@@ -79,9 +97,13 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return w.Run(ctx)
+		err = w.Run(ctx)
+		stats := w.Stats()
+		log.Printf("claims=%d confirmed=%d receipt_hits=%d retries=%d lost_leases=%d in_flight=%d",
+			stats.Claims, stats.Confirmed, stats.ReceiptHits, stats.StorageRetries, stats.LeaseLosses, stats.InFlight)
+		return err
 	default:
-		return fmt.Errorf("usage: email worker <mail|urgent> | welcome <recipient> | urgent <recipient> | receipt <order> <recipient>")
+		return fmt.Errorf("usage: email worker <mail|urgent> | stats <mail|urgent> | welcome <recipient> | urgent <recipient> | receipt <order> <recipient>")
 	}
 	if err != nil {
 		if id != "" {

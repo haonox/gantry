@@ -107,3 +107,31 @@ func generation(expected []int64) (int64, error) {
 	}
 	return expected[0], nil
 }
+
+// QueueStats is a point-in-time snapshot shared by all workers on this queue.
+// The six phase counts are disjoint. Due and ExpiredLeases are subsets.
+type QueueStats struct {
+	ObservedAt     time.Time // Redis server time.
+	Ready          int64
+	Scheduled      int64
+	Retrying       int64
+	Leased         int64 // Claimed but not started.
+	Running        int64 // Started and not yet settled.
+	Dead           int64
+	Due            int64         // Scheduled or retrying jobs waiting for promotion.
+	ExpiredLeases  int64         // Leased or running jobs waiting for recovery.
+	OldestReadyAge time.Duration // Time since the head last entered Ready.
+	OldestDeadAge  time.Duration
+	DueLag         time.Duration // Overdue time of the earliest delayed job.
+	NextDueAt      time.Time     // Earliest scheduled or retry time, zero if none.
+}
+
+// Stats reads the queue atomically without claiming jobs or running cleanup.
+// It returns an error if older jobs lack phase indexes or the counts disagree.
+func (q *Queue) Stats(ctx context.Context) (QueueStats, error) {
+	if _, err := q.destination(""); err != nil {
+		return QueueStats{}, err
+	}
+	snapshot, err := q.store.Stats(ctx)
+	return QueueStats(snapshot), err
+}

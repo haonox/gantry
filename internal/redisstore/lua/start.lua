@@ -6,6 +6,11 @@ assert(redis.call('HEXISTS', bodies, id) == 1, 'missing job body')
 local attempt = number(attempts, id)
 if phase == 'running' then return attempt end
 if attempt >= number(limits, id) then return -1 end
+-- Check the additional indexes before charging this attempt.
+for _, key in ipairs({leased_index, running_index}) do
+    local kind = redis.call('TYPE', key).ok
+    assert(kind == 'none' or kind == 'hash', 'unexpected phase index type')
+end
 local granted = redis.call('HINCRBY', attempts, id, 1)
-redis.call('HSET', phases, id, 'running')
+transition(id, 'running')
 return granted

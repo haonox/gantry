@@ -199,7 +199,7 @@ func TestSameClaimRequest(t *testing.T) {
 	keys := s.extra("claim:fixed")
 	for range 2 {
 		row, err := claimScript.Run(ctx, c, keys, "token", 60000, recoveryLimit).StringSlice()
-		if err != nil || len(row) != 9 || row[0] != "j" || row[3] != "1" {
+		if err != nil || len(row) != 11 || row[0] != "j" || row[3] != "1" {
 			t.Fatal(row, err)
 		}
 	}

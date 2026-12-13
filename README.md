@@ -2,7 +2,7 @@
 
 Gantry is a Go library for running typed background jobs on Redis. Define a task once, enqueue a Go value and register a typed handler. Tasks that share a queue also share the worker's concurrency limit.
 
-**Milestone 2** introduces `Task[T]`, shared queues, producer routing and optional idempotency keys. The API and storage layout are still under development.
+**Milestone 3** adds batched lease renewal, bounded shutdown, transport recovery and queue statistics. The v3 key space now includes phase indexes. See the [upgrade notes](#upgrade-from-milestone-2) before mixing versions. The API is still under development.
 
 - [Gantry Reliability Specification](docs/reliability.md) describes the reliability contract and acceptance tests in Chinese.
 - [原型设计与 asynq 阅读笔记](docs/design.zh-CN.md) records the original v1 design.
@@ -27,6 +27,7 @@ Both receipt requests return the same ID. The mail worker prints one welcome and
 
 ```sh
 go run ./examples/email urgent reader@example.com
+go run ./examples/email stats urgent
 go run ./examples/email worker urgent
 ```
 
@@ -108,16 +109,77 @@ The initial namespace and queue are both `default`. The route table is copied at
 
 The default budget is five execution grants including the first, with a 30-minute timeout per attempt. Use `gantry.DefineWith[T](name, gantry.TaskOptions{...})` to set defaults or override them at enqueue time. Claim creates a fresh delivery token. After JSON decoding, Start grants one attempt. Only then does Gantry invoke the handler. A crash after Start may consume a grant even if user code has not yet run. Invalid payloads go directly to Dead without a grant. An unknown task is deferred by five seconds. The third miss or a miss at least 60 seconds after the first sends it to Dead without consuming an attempt.
 
-Inspect recent failures with `q.Dead(ctx, 20)`. Pass the observed generation to `q.Replay(ctx, job.ID, job.Generation)` or `q.Discard(ctx, job.ID, job.Generation)`. Omitting the generation targets generation 1 only. A stale generation on a dead job returns `ErrConflict`. Replay preserves the ID and delivery count, advances the generation and resets attempt and recovery counts. Replay restores the original binding unless another job owns it, in which case it returns `ErrIdempotencyConflict`. Dead jobs retain their payload, current error and one previous generation summary until resolved. Avoid putting secrets in either.
+Inspect recent failures with `q.Dead(ctx, 20)`. Pass the observed generation to `q.Replay(ctx, job.ID, job.Generation)` or `q.Discard(ctx, job.ID, job.Generation)`. Omitting the generation targets generation 1 only. A stale generation on a dead job returns `ErrConflict`. Replay preserves the ID and delivery count, advances the generation and resets attempt and recovery counts. Replay restores the original binding unless another job owns it, in which case it returns `ErrIdempotencyConflict`. By default, dead jobs retain their payload, current error and one previous generation summary until resolved. Avoid putting secrets in either.
+
+## Worker lifecycle
+
+```go
+w, err := gantry.NewWorker(client.Queue("mail"), gantry.WorkerOptions{
+    Concurrency:     8,
+    LeaseDuration:   30 * time.Second,
+    MaxPollInterval: 500 * time.Millisecond,
+    DrainTimeout:    20 * time.Second,
+    ShutdownTimeout: 30 * time.Second,
+}, welcome.Handle(handleWelcome))
+if err != nil {
+    return err
+}
+err = w.Run(ctx)
+stats := w.Stats()
+log.Printf("claims=%d in_flight=%d lost=%d", stats.Claims, stats.InFlight, stats.LeaseLosses)
+return err
+```
+
+The default concurrency is one. A delivery uses its slot through decoding, execution and settlement. A handler ignoring cancellation still occupies its slot. A worker can run again after it stops. Overlapping calls return `gantry.ErrWorkerRunning`.
+
+1. Cancel the context passed to `Run` to stop intake. Workers release deliveries that have not started and allow active handlers to finish with lease renewal.
+2. After `DrainTimeout` the worker cancels remaining handler contexts. The default is two thirds of the total shutdown budget. Handlers should respect cancellation and make external side effects idempotent.
+3. At `ShutdownTimeout` (30 seconds by default, **including** drain), the worker stops initiating writes and returns `gantry.ErrShutdownTimeout` if work remains. Go cannot forcibly stop handler code. Late results are ignored. Existing Redis commands can still have an uncertain outcome. Set the process termination grace period above this budget.
+
+`w.Stats()` samples process-local counters without a Redis round trip. Individual fields can change between reads. `Reserved` includes pending and uncertain claims. `InFlight` counts known deliveries, including `Executing` and `Settling`. Handler and settlement times accumulate across runs of the same worker. Compare `SubmissionAttempts`, `Confirmed` and `ReceiptHits` when investigating a lost reply. Retries and hits are local observations. Diagnostic logs use a bounded buffer of 64 events. The worker counts full-buffer drops and logger panics in `DroppedLogs`.
+
+## Inspect queue health
+
+Run `go run ./examples/email stats mail` from another terminal. The command can run without a worker. It reads a single queue using the same namespace as the producers.
+
+```go
+q := client.Queue("mail")
+stats, err := q.Stats(ctx)
+if err != nil {
+    return err
+}
+backlog := stats.Ready + stats.Due
+log.Printf("backlog=%d active=%d dead=%d", backlog, stats.Leased+stats.Running, stats.Dead)
+if stats.OldestReadyAge > time.Minute || stats.DueLag > time.Minute || stats.ExpiredLeases > 0 {
+    log.Print("check worker capacity and Redis connectivity")
+}
+```
+
+`q.Stats(ctx)` reads an atomic snapshot using Redis time. The query does no maintenance and returns a fixed number of values regardless of queue depth. It reads counts and index heads without scanning jobs or fetching payloads.
+
+| Fields | Interpretation |
+| --- | --- |
+| `Ready`, `Scheduled`, `Retrying`, `Leased`, `Running`, `Dead` | Six disjoint phase counts. Leased jobs are waiting for Start. Running includes jobs awaiting settlement. |
+| `Due`, `DueLag`, `NextDueAt` | Due is the overdue subset of scheduled and retrying jobs. Lag measures time past the earliest due time. The timestamp is zero when there are no delayed jobs. |
+| `ExpiredLeases` | Subset of leased and running jobs awaiting recovery. |
+| `OldestReadyAge`, `OldestDeadAge` | Age since entering the current state. A replay resets the ready wait. Empty indexes report zero. |
+| `ObservedAt` | Time of the snapshot on the Redis server. |
+
+Choose alert thresholds based on service goals. The example reports lag above one minute, expired leases or 100 dead jobs. Keep job IDs, payloads and business keys out of metric labels.
 
 ## Delivery and operations
 
-- Design handlers for **at-least-once delivery**. If a worker exits after a side effect and before acknowledgment, another worker can repeat the effect. Use a business key or job ID for idempotency.
-- Redis tracks leases and due times. A worker renews a 30-second lease every 10 seconds by default. Recovery and promotion happen during claims. With no workers, jobs stay in Redis until consumption resumes. Ten lease recoveries in one generation end automatic recovery.
-- Start and settlement can be retried with the same credential. A 60-second receipt records the first accepted outcome, including the original retry time. The worker makes at most three submission attempts and a read-only check on uncertainty. It never reruns a handler to retry an ACK. Claim markers live for at least 60 seconds or the original lease, whichever is longer. Size Redis for these temporary records even when the ready queue is empty.
-- `Run` defaults to one handler and a 500 ms maximum idle poll interval. Cancellation stops new claims and signals active handlers. Handlers must honor their contexts since Go cannot forcibly stop them.
-- A claim error, unresolved protocol failure or uncertain submission stops intake and returns an error after active handlers return. Check `errors.Is(err, gantry.ErrOutcomeUnknown)` when a write may have taken effect. Supervise the process or restart with backoff. Renewal and settlement errors are logged through `slog`. A lost reply can leave the operation outcome unknown. The example disables automatic Redis command retries to avoid silently repeating claims.
-- Use a Redis instance with sufficient memory, no key eviction and a persistence policy appropriate for the workload. Keep the `gantry:v3:` namespace private. Its hash tag joins the unpadded base64url encodings of the namespace (`default`) and the queue name with a colon. Tests use standalone Redis. Cluster failover and persistence under failure have not been validated.
+- Design handlers for **at-least-once delivery**. A crash after an external side effect and before acknowledgment can repeat the effect. Use a business key or job ID for idempotency.
+- A worker renews a 30-second lease every 10 seconds by default in groups of up to 64. Redis checks each grant separately. A blocked or failed request cannot extend a local deadline. Ten lease recoveries in one generation end automatic recovery.
+- Polling adapts to known due times, lease expirations and the maximum idle interval (500 ms by default). Recovery, promotion and cleanup run during claims. A queue without available workers will retain its backlog.
+- Temporary storage errors trigger bounded backoff. A claim with an unknown outcome reserves its slot for one lease, which can delay recovery for a single-slot worker. Start and settlement retry transport failures with the same credential within the safe write budget. A 60-second receipt preserves the accepted outcome and retry time. On an ambiguous submission the worker checks the receipt without re-executing the handler. Claim markers live for at least 60 seconds or the original lease, whichever is longer.
+- Protocol errors, invalid credentials and a closed pool stop intake. Inspect the error from `Run`. The [example](examples/email/main.go) sets `MaxRetries: -1` to disable transparent client retries and handles SIGINT and SIGTERM.
+- **Automatic dead-job deletion is opt-in.** `WorkerOptions.DeadRetention` sets a maximum age and `MaxDeadJobs` sets a count target. Each defaults to zero (disabled). Workers permanently delete the oldest entries that exceed either rule, up to 32 per poll across both rules. This is a soft limit because cleanup requires polling. A worker logs a warning when it observes the count crossing 80% of its target. Monitor `DeadRemoved` and configure all workers on a queue consistently. Replay removes a job from the dead index. Cleanup leaves the business key's deduplication window intact.
+- Use a Redis instance with sufficient memory, no key eviction and a persistence policy appropriate for the workload. Keep the `gantry:v3:` namespace private. The hash tag joins the unpadded base64url encodings of the namespace and queue name with a colon. Fault tests cover AOF restart, a synchronized replica promotion and slot validation on a cluster-enabled node. Asynchronous replication may lose writes that had not reached the promoted node. Multi-shard failover and automatic endpoint discovery require separate deployment tests.
+
+## Upgrade from Milestone 2
+
+Stop old producers and drain active workers before deploying this version. Existing v3 jobs remain consumable. New scripts maintain one additional index entry per non-dead job. Old writers cannot maintain these indexes. Avoid running older workers against newly indexed jobs. Until older ready, delayed and active entries transition or drain, `Stats` can return an incomplete-index error. Treat that error as unknown queue health. Dead jobs retained from Milestone 2 can be replayed normally.
 
 ## Upgrade from Milestone 1
 
@@ -127,12 +189,17 @@ The v3 layout requires task metadata absent in v1 and v2. Stop old producers and
 
 ## Develop
 
-With `redis-server` on PATH, tests start private Redis processes using temporary Unix sockets. Integration tests skip if the binary is missing.
+Put `redis-server` on PATH (Redis 7 or newer for the full test suite). Tests use temporary directories, private Unix sockets and loopback ports for replication and Cluster. They never use `REDIS_ADDR`. Integration tests skip if the binary is missing. Run without `-short` for the full suite.
 
 ```sh
 go test -race ./...
 go vet ./...
 go test -run '^$' -bench RoundTrip -benchmem .
+go test -race -count=1 -v -run 'Redis|ClusterScriptSlots' ./...
+GANTRY_STRESS_WAVES=40 go test -race -count=1 -v -run '^TestWorkerResourceBounds$' .
 ```
 
 The benchmark measures one sequential enqueue, claim, Start and acknowledgment with a receipt on a local Unix socket. It excludes handler execution, idle waiting and network latency between hosts.
+
+
+The resource test runs six waves by default. Each wave holds 70 concurrent jobs with 32 KiB payloads through at least two renewal cycles using a two-connection worker pool. It checks slot ownership, stale leases, post-drain goroutine counts and live heap after GC. The heap and goroutine thresholds are regression checks for this workload. Measure production capacity separately.

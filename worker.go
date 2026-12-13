@@ -15,6 +15,14 @@ import (
 // ErrNoRetry can be wrapped by a handler to send a job straight to Dead.
 var ErrNoRetry = worker.ErrNoRetry
 
+// ErrShutdownTimeout means Run stopped waiting for outstanding work. Late
+// handlers may still be running, but can no longer submit their results.
+var ErrShutdownTimeout = worker.ErrShutdownTimeout
+
+// ErrWorkerRunning rejects overlapping runs, including after a shutdown
+// timeout while a previous handler has yet to return.
+var ErrWorkerRunning = worker.ErrRunning
+
 // Handler processes one delivery. Handlers should honor context cancellation
 // and make external side effects idempotent.
 type Handler[T any] func(context.Context, Job[T]) error
@@ -24,6 +32,10 @@ type WorkerOptions struct {
 	Concurrency     int           // Maximum active handlers, default 1.
 	LeaseDuration   time.Duration // Renewed every third of the lease, default 30 seconds.
 	MaxPollInterval time.Duration // Maximum idle wait, default 500 ms.
+	DrainTimeout    time.Duration // Grace before canceling handlers. Default 20 seconds.
+	ShutdownTimeout time.Duration // Total shutdown budget, including drain. Default 30 seconds.
+	DeadRetention   time.Duration // Optional age for automatic dead job removal. Zero disables age-based removal.
+	MaxDeadJobs     int           // Optional count target. Excess dead jobs are permanently removed oldest first.
 	Logger          *slog.Logger  // Defaults to slog.Default().
 }
 
@@ -36,6 +48,18 @@ func (o *WorkerOptions) defaults() error {
 	}
 	if o.MaxPollInterval == 0 {
 		o.MaxPollInterval = 500 * time.Millisecond
+	}
+	if o.ShutdownTimeout == 0 {
+		o.ShutdownTimeout = 30 * time.Second
+	}
+	if o.DrainTimeout == 0 {
+		o.DrainTimeout = o.ShutdownTimeout / 3 * 2
+	}
+	if o.DrainTimeout <= 0 || o.DrainTimeout >= o.ShutdownTimeout {
+		return errors.New("gantry: drain must be positive and shorter than shutdown")
+	}
+	if o.DeadRetention < 0 || o.MaxDeadJobs < 0 || o.MaxDeadJobs > 1<<31-1 {
+		return errors.New("gantry: invalid dead retention")
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
@@ -110,7 +134,11 @@ func NewWorker(dest Destination, opts WorkerOptions, regs ...Registration) (*Wor
 		handlers[r.name] = r.prepare
 	}
 	return &Worker{queue: q, handlers: handlers, opts: worker.Options{
-		Concurrency: opts.Concurrency, Lease: opts.LeaseDuration, MaxPollInterval: opts.MaxPollInterval, Logger: opts.Logger.With("queue", q.name),
+		Runtime:      &worker.Runtime{},
+		DrainTimeout: opts.DrainTimeout, ShutdownTimeout: opts.ShutdownTimeout,
+		DeadRetention: protocol.DeadRetention{MaxAge: opts.DeadRetention, MaxJobs: opts.MaxDeadJobs},
+		Concurrency:   opts.Concurrency, Lease: opts.LeaseDuration, MaxPollInterval: opts.MaxPollInterval,
+		Logger: opts.Logger.With("queue", q.name),
 	}}, nil
 }
 
@@ -122,8 +150,40 @@ func (w *Worker) prepare(d *protocol.Delivery) (worker.Invoke, error) {
 	return prepare(d)
 }
 
-// Run claims work until cancellation or an unrecoverable error, then waits
-// for in-flight handlers. Handlers must honor context cancellation.
+// WorkerStats is a process-local snapshot. Counters accumulate across Run calls.
+// InFlight counts outstanding deliveries, including preparation and settlement.
+type WorkerStats struct {
+	Running            bool
+	Reserved           int64 // Occupied slots, including pending or uncertain claims.
+	InFlight           int64
+	Settling           int64
+	HandlerTime        time.Duration // Cumulative invocation time.
+	SettlementTime     time.Duration // Cumulative submission and lookup time.
+	SubmissionAttempts uint64
+	Confirmed          uint64 // Deliveries with confirmed settlement, including receipt hits.
+	ReceiptHits        uint64
+	Executing          int64
+	Claims             uint64
+	EmptyPolls         uint64
+	Renewals           uint64
+	LeaseLosses        uint64
+	StorageRetries     uint64
+	HandlerTimeouts    uint64
+	Unconfirmed        uint64
+	DeadRemoved        uint64
+	DroppedLogs        uint64
+}
+
+// Stats does not contact Redis. Individual counters are sampled independently.
+func (w *Worker) Stats() WorkerStats {
+	if w == nil || w.opts.Runtime == nil {
+		return WorkerStats{}
+	}
+	return WorkerStats(w.opts.Runtime.Snapshot())
+}
+
+// Run stops claiming on cancellation, drains active handlers, then cancels
+// them and allows bounded settlement. It never closes the borrowed Redis client.
 func (w *Worker) Run(ctx context.Context) error {
 	if w == nil || w.queue == nil {
 		return errors.New("gantry: uninitialized worker")

@@ -26,7 +26,7 @@ if action == 'replay' then
     for _, key in ipairs({attempts, recoveries, deferrals}) do redis.call('HSET', key, id, 0) end
     redis.call('HDEL', reasons, id)
     redis.call('HDEL', first_defer, id)
-    push_ready(id)
+    push_ready(id, now_ms())
 else
     forget(id)
 end

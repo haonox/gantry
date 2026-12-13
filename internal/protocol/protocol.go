@@ -12,6 +12,7 @@ var (
 	ErrLeaseLost           = errors.New("gantry: lease lost")
 	ErrConflict            = errors.New("gantry: conflicting state transition")
 	ErrUnknown             = errors.New("gantry: operation outcome unknown")
+	ErrUnavailable         = errors.New("gantry: temporary storage failure")
 	ErrProtocol            = errors.New("gantry: invalid storage protocol")
 )
 
@@ -46,6 +47,23 @@ type Delivery struct {
 	// SafeUntil is a conservative local bound, measured from before the
 	// Claim request. Only a confirmed renewal may extend it.
 	SafeUntil time.Time
+}
+
+const MaxRenewBatch = 64
+
+// DeadRetention is opt-in. Zero disables the corresponding purge rule.
+type DeadRetention struct {
+	MaxAge  time.Duration
+	MaxJobs int
+}
+
+// Poll contains either a delivery or a Redis-based scheduling hint.
+// Wait is negative without a known deadline, zero for an immediate rescan.
+type Poll struct {
+	Delivery  *Delivery
+	Wait      time.Duration
+	Removed   int
+	DeadCount int64 // Before bounded cleanup.
 }
 
 type Action string

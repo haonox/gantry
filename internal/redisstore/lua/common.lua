@@ -1,13 +1,14 @@
--- Shared KEYS[1..28] in the order declared by New. Hashes 5..25 use job IDs.
+-- Shared KEYS[1..33] in the order declared by New. Hashes 5..25 use job IDs.
 local ready, delayed, leases, dead, bodies, limits, generations, attempts,
       deliveries, recoveries, owners, phases, reasons, deferrals,
       tasks, timeouts, created, first_defer, previous_errors, scopes, fingerprints, windows,
-      previous_attempts, previous_recoveries, previous_failures, bindings, digests, expirations = unpack(KEYS)
+      previous_attempts, previous_recoveries, previous_failures, bindings, digests, expirations,
+      ready_since, scheduled_index, retry_index, leased_index, running_index = unpack(KEYS)
 
 -- Check physical types before a multi-key transition. Redis does not roll
 -- back earlier commands when a script encounters WRONGTYPE.
 local function validate_keys()
-    for i = 1, 28 do
+    for i = 1, 33 do
         local expected = i == 1 and 'list' or ((i <= 4 or i == 28) and 'zset' or 'hash')
         local actual = redis.call('TYPE', KEYS[i]).ok
         assert(actual == 'none' or actual == expected, 'unexpected queue key type')
@@ -40,12 +41,26 @@ local function unclaim(id)
     redis.call('HDEL', owners, id)
 end
 
+-- One small field per non-dead job. Separate hash lengths give constant
+-- time phase counts even when two phases share a primary sorted set.
+local by_phase = {ready=ready_since, scheduled=scheduled_index, retrying=retry_index,
+                  leased=leased_index, running=running_index}
+local function transition(id, phase, now)
+    local prior = by_phase[redis.call('HGET', phases, id)]
+    if prior then redis.call('HDEL', prior, id) end
+    if phase then
+        if by_phase[phase] then redis.call('HSET', by_phase[phase], id, now or 1) end
+        redis.call('HSET', phases, id, phase)
+    end
+end
+
 local function forget(id)
+    transition(id, nil)
     for i = 5, 25 do redis.call('HDEL', KEYS[i], id) end
 end
 
-local function push_ready(id)
-    redis.call('HSET', phases, id, 'ready')
+local function push_ready(id, now)
+    transition(id, 'ready', now)
     redis.call('RPUSH', ready, id)
 end
 
@@ -86,12 +101,12 @@ end
 
 local function archive(id, now, reason)
     terminal(id, now)
-    redis.call('HSET', phases, id, 'dead')
+    transition(id, 'dead')
     redis.call('HSET', reasons, id, reason)
     redis.call('ZADD', dead, now, id)
 end
 
 local function schedule(id, due, phase)
-    redis.call('HSET', phases, id, phase)
+    transition(id, phase)
     redis.call('ZADD', delayed, due, id)
 end

@@ -266,21 +266,20 @@ func TestHeartbeatAndShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = runTask(ctx, q, WorkerOptions{LeaseDuration: 180 * time.Millisecond}, func(ctx context.Context, j Job[int]) error {
+		if j.ID != id {
+			t.Error(j.ID)
+		}
+		stop() // Drain must outlive the initial lease and keep renewing.
 		time.Sleep(420 * time.Millisecond)
+		if ctx.Err() != nil {
+			t.Error("handler canceled during drain")
+		}
 		if d, err := q.store.Claim(ctx, time.Second); err != nil || d != nil {
 			t.Error(d, err)
 		}
-		stop()
 		return ctx.Err()
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	jobs, err := q.Dead(t.Context(), 1)
-	if err != nil || len(jobs) != 1 || jobs[0].ID != id || jobs[0].Attempts != 1 || jobs[0].Error != "context canceled" {
-		t.Fatal(jobs, err)
-	}
-	if ok, err := q.Discard(t.Context(), id); err != nil || !ok {
 		t.Fatal(err)
 	}
 	expectEmpty(t, c)
