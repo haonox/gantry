@@ -1,0 +1,78 @@
+// Package protocol defines the queue's storage-independent execution contract.
+package protocol
+
+import (
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+var (
+	ErrLeaseLost = errors.New("gantry: lease lost")
+	ErrConflict  = errors.New("gantry: conflicting state transition")
+	ErrUnknown   = errors.New("gantry: operation outcome unknown")
+	ErrProtocol  = errors.New("gantry: invalid storage protocol")
+)
+
+type Message struct {
+	ID          string
+	Payload     []byte
+	MaxAttempts int
+	Delay       time.Duration
+}
+
+// Credential identifies one grant on a queue. A token is never shared between claims.
+type Credential struct {
+	ID         string
+	Generation int64
+	Token      string
+}
+
+type Delivery struct {
+	Credential
+	Payload    []byte
+	Deliveries int64
+	Recoveries int
+	// SafeUntil is a conservative local bound, measured from before the
+	// Claim request. Only a confirmed renewal may extend it.
+	SafeUntil time.Time
+}
+
+type Action string
+
+const (
+	Ack     Action = "ack"
+	Retry   Action = "retry"
+	Archive Action = "archive"
+	Release Action = "release"
+	Defer   Action = "defer"
+)
+
+// Settlement is frozen before the first submission, including any jitter.
+type Settlement struct {
+	Action Action
+	Delay  time.Duration
+	Reason string
+}
+
+type Receipt struct {
+	Duplicate bool
+	State     string // completed, retrying, ready or dead
+	DueMS     int64  // Original Redis retry time, zero unless retrying.
+}
+
+type DeadJob struct {
+	ID         string
+	Payload    json.RawMessage
+	Generation int64
+	Attempts   int
+	Deliveries int64
+	Recoveries int
+	Error      string
+	FailedAt   time.Time
+}
+
+// SafeDeadline discounts network time and leaves room for cancellation.
+func SafeDeadline(sent time.Time, lease time.Duration) time.Time {
+	return sent.Add(lease - lease/10)
+}
