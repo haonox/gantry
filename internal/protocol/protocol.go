@@ -8,17 +8,22 @@ import (
 )
 
 var (
-	ErrLeaseLost = errors.New("gantry: lease lost")
-	ErrConflict  = errors.New("gantry: conflicting state transition")
-	ErrUnknown   = errors.New("gantry: operation outcome unknown")
-	ErrProtocol  = errors.New("gantry: invalid storage protocol")
+	ErrIdempotencyConflict = errors.New("gantry: idempotency conflict")
+	ErrLeaseLost           = errors.New("gantry: lease lost")
+	ErrConflict            = errors.New("gantry: conflicting state transition")
+	ErrUnknown             = errors.New("gantry: operation outcome unknown")
+	ErrProtocol            = errors.New("gantry: invalid storage protocol")
 )
 
 type Message struct {
-	ID          string
-	Payload     []byte
-	MaxAttempts int
-	Delay       time.Duration
+	Task                string
+	Timeout             time.Duration
+	IdempotencyKey      string
+	DeduplicationWindow time.Duration
+	ID                  string
+	Payload             []byte
+	MaxAttempts         int
+	Delay               time.Duration
 }
 
 // Credential identifies one grant on a queue. A token is never shared between claims.
@@ -29,6 +34,11 @@ type Credential struct {
 }
 
 type Delivery struct {
+	Task        string
+	Queue       string
+	Timeout     time.Duration
+	MaxAttempts int
+	CreatedAt   time.Time
 	Credential
 	Payload    []byte
 	Deliveries int64
@@ -63,6 +73,7 @@ type Receipt struct {
 
 type DeadJob struct {
 	ID         string
+	Task       string
 	Payload    json.RawMessage
 	Generation int64
 	Attempts   int
@@ -70,6 +81,12 @@ type DeadJob struct {
 	Recoveries int
 	Error      string
 	FailedAt   time.Time
+
+	// Only the immediately preceding generation is retained.
+	PreviousError      string
+	PreviousAttempts   int
+	PreviousRecoveries int
+	PreviousFailedAt   time.Time
 }
 
 // SafeDeadline discounts network time and leaves room for cancellation.

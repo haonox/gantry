@@ -1,6 +1,6 @@
 # Gantry 原型设计与 asynq 阅读笔记
 
-本文保留最初的 v1 原型设计，供历史对照。Milestone 1 已切换到独立的 v2 存储格式，领取、授权、提交与计数规则见[当前实现说明](../README.md)。目标契约与验收用例见 [Gantry Reliability Specification](reliability.md)。
+本文保留最初的 v1 原型设计，供历史对照。Milestone 2 已切换到独立的 v3 存储格式，领取、授权、提交与计数规则见[当前实现说明](../README.md)。目标契约与验收用例见 [Gantry Reliability Specification](reliability.md)。
 
 目标是让调用方用一个 Go 类型、一条队列和一个函数就能完成后台任务处理。先验证多进程竞争、失败重试和宕机接管，再根据真实负载决定哪些扩展值得增加。
 

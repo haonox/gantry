@@ -23,15 +23,16 @@ type Store interface {
 }
 
 type Options struct {
-	Concurrency                     int
-	Lease, Timeout, MaxPollInterval time.Duration
-	Logger                          *slog.Logger
+	Concurrency            int
+	Lease, MaxPollInterval time.Duration
+	Logger                 *slog.Logger
 }
 
 // Prepare decodes before Start. Invoke is called only after an authorized Start.
 type Prepare func(*protocol.Delivery) (Invoke, error)
 type Invoke func(context.Context, int) error
 
+var ErrUnknownTask = errors.New("gantry: unknown task")
 var ErrNoRetry = errors.New("gantry: do not retry")
 
 // Run stops intake on uncertain or incompatible writes. Other deliveries

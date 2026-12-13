@@ -1,5 +1,5 @@
-// Command email demonstrates separate producers and workers sharing one queue.
-// The worker prints deliveries. It never connects to a mail server.
+// Command email demonstrates two task types, exact routes and explicit queues.
+// Workers print deliveries without connecting to a mail server.
 package main
 
 import (
@@ -14,9 +14,21 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-type Email struct {
+type Welcome struct {
 	To string `json:"to"`
 }
+
+type Receipt struct {
+	Order string `json:"order"`
+	To    string `json:"to"`
+}
+
+var (
+	welcome = gantry.Define[Welcome]("email.welcome.v1")
+	receipt = gantry.DefineWith[Receipt]("email.receipt.v1", gantry.TaskOptions{
+		MaxAttempts: 3, Timeout: 10 * time.Second,
+	})
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -31,27 +43,52 @@ func run(args []string) error {
 	if addr == "" {
 		addr = "127.0.0.1:6379"
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1})
-	defer client.Close()
-
-	q, err := gantry.New[Email](client, "example.email.v1")
+	rdb := redis.NewClient(&redis.Options{Addr: addr, MaxRetries: -1})
+	defer rdb.Close()
+	client, err := gantry.NewClientWith(rdb, gantry.ClientOptions{
+		Namespace: "example",
+		Routes:    []gantry.Route{welcome.RouteTo("mail"), receipt.RouteTo("mail")},
+	})
 	if err != nil {
 		return err
 	}
+
+	var id string
 	switch {
-	case len(args) == 2 && args[0] == "enqueue":
-		id, err := q.EnqueueWith(ctx, Email{To: args[1]}, gantry.EnqueueOptions{Delay: time.Second})
-		if err != nil {
-			return fmt.Errorf("enqueue %s: %w", id, err)
-		}
-		log.Printf("queued %s", id)
-		return nil
-	case len(args) == 1 && args[0] == "worker":
-		return q.Run(ctx, gantry.WorkerOptions{Concurrency: 4}, func(ctx context.Context, j gantry.Job[Email]) error {
-			log.Printf("job=%s attempt=%d welcome %s", j.ID, j.Attempt, j.Payload.To)
-			return nil
+	case len(args) == 2 && args[0] == "welcome":
+		id, err = welcome.Enqueue(ctx, client, Welcome{To: args[1]})
+	case len(args) == 2 && args[0] == "urgent":
+		id, err = welcome.Enqueue(ctx, client.Queue("urgent"), Welcome{To: args[1]})
+	case len(args) == 3 && args[0] == "receipt":
+		order := args[1]
+		id, err = receipt.EnqueueWith(ctx, client, Receipt{Order: order, To: args[2]}, gantry.EnqueueOptions{
+			IdempotencyKey: "receipt/" + order,
+			Delay:          time.Second,
 		})
+	case len(args) == 2 && args[0] == "worker" && (args[1] == "mail" || args[1] == "urgent"):
+		w, err := gantry.NewWorker(client.Queue(args[1]), gantry.WorkerOptions{Concurrency: 4},
+			welcome.Handle(func(_ context.Context, j gantry.Job[Welcome]) error {
+				log.Printf("job=%s queue=%s attempt=%d welcome %s", j.ID, j.Queue, j.Attempt, j.Payload.To)
+				return nil
+			}),
+			receipt.Handle(func(_ context.Context, j gantry.Job[Receipt]) error {
+				log.Printf("job=%s queue=%s attempt=%d receipt %s for %s", j.ID, j.Queue, j.Attempt, j.Payload.Order, j.Payload.To)
+				return nil
+			}),
+		)
+		if err != nil {
+			return err
+		}
+		return w.Run(ctx)
 	default:
-		return fmt.Errorf("usage: email worker | email enqueue <recipient>")
+		return fmt.Errorf("usage: email worker <mail|urgent> | welcome <recipient> | urgent <recipient> | receipt <order> <recipient>")
 	}
+	if err != nil {
+		if id != "" {
+			return fmt.Errorf("enqueue candidate %s: %w", id, err)
+		}
+		return fmt.Errorf("enqueue: %w", err)
+	}
+	log.Printf("job=%s", id)
+	return nil
 }

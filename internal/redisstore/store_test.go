@@ -16,7 +16,7 @@ func fixture(t *testing.T, max int) (*redis.Client, *Store) {
 	t.Helper()
 	c := testutil.Redis(t)
 	s := New(c, "default", "test")
-	if err := s.Enqueue(t.Context(), protocol.Message{ID: "j", Payload: []byte("42"), MaxAttempts: max}); err != nil {
+	if _, err := s.Enqueue(t.Context(), protocol.Message{Task: "test", Timeout: time.Second, ID: "j", Payload: []byte("42"), MaxAttempts: max}); err != nil {
 		t.Fatal(err)
 	}
 	return c, s
@@ -151,21 +151,22 @@ func TestRecoveryBeforeAndAfterStart(t *testing.T) {
 func TestVersionAndNamespaceIsolation(t *testing.T) {
 	c := testutil.Redis(t)
 	ctx := t.Context()
-	old := "gantry:v1:{test}:ready"
-	if err := c.RPush(ctx, old, "j").Err(); err != nil {
-		t.Fatal(err)
-	}
-	s := New(c, "default", "test")
-	if d, err := s.Claim(ctx, time.Minute); d != nil || err != nil {
-		t.Fatal(d, err)
-	}
-	if got := c.LIndex(ctx, old, 0).Val(); got != "j" {
-		t.Fatal(got)
+	for _, old := range []string{"gantry:v1:{test}:ready", "gantry:v2:{ZGVmYXVsdA:dGVzdA}:ready"} {
+		if err := c.RPush(ctx, old, "j").Err(); err != nil {
+			t.Fatal(err)
+		}
+		s := New(c, "default", "test")
+		if d, err := s.Claim(ctx, time.Minute); d != nil || err != nil {
+			t.Fatal(d, err)
+		}
+		if got := c.LIndex(ctx, old, 0).Val(); got != "j" {
+			t.Fatal(got)
+		}
 	}
 	first := New(c, "a:b", "c")
 	second := New(c, "a", "b:c")
 	for _, q := range []*Store{first, second} {
-		if err := q.Enqueue(ctx, protocol.Message{ID: "j", Payload: []byte("42"), Delay: time.Hour, MaxAttempts: 1}); err != nil {
+		if _, err := q.Enqueue(ctx, protocol.Message{Task: "test", Timeout: time.Second, ID: "j", Payload: []byte("42"), Delay: time.Hour, MaxAttempts: 1}); err != nil {
 			t.Fatal(err)
 		}
 		checkState(t, c, q, "scheduled", "")
@@ -238,4 +239,68 @@ func TestConcurrentGrantAndSettlement(t *testing.T) {
 	next := take(t, s)
 	start(t, s, next, 2)
 	checkState(t, c, s, "running", next.Token)
+}
+
+// A cleanup backlog must neither extend the window nor delete a newer job.
+func TestBindingCleanupWithBacklog(t *testing.T) {
+	c := testutil.Redis(t)
+	ctx := t.Context()
+	s := New(c, "default", "test")
+	m := protocol.Message{ID: "old", Task: "task", Payload: []byte("42"), Timeout: time.Second, MaxAttempts: 1, IdempotencyKey: "key", DeduplicationWindow: time.Hour}
+	if _, err := s.Enqueue(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	d := take(t, s)
+	start(t, s, d, 1)
+	if _, err := s.Settle(ctx, d.Credential, protocol.Settlement{Action: protocol.Ack}); err != nil {
+		t.Fatal(err)
+	}
+	scope, _ := identity(m)
+	key := s.prefix + "expirations"
+	due := []redis.Z{{Member: string(scope) + m.ID, Score: 1}}
+	for i := range 32 {
+		due = append(due, redis.Z{Member: string(make([]byte, 32)) + string(rune(i)), Score: 0})
+	}
+	if err := c.ZAdd(ctx, key, due...).Err(); err != nil {
+		t.Fatal(err)
+	}
+	m.ID = "replacement"
+	if id, err := s.Enqueue(ctx, m); id != m.ID || err != nil {
+		t.Fatal(id, err)
+	}
+	if n, err := c.ZCard(ctx, key).Result(); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	next := take(t, s)
+	if next.ID != m.ID || c.ZCard(ctx, key).Val() != 0 {
+		t.Fatal(next)
+	}
+	m.ID = "another"
+	if id, err := s.Enqueue(ctx, m); id != next.ID || err != nil {
+		t.Fatal(id, err)
+	}
+}
+
+func TestDamagedBindingDoesNotRevokeLease(t *testing.T) {
+	c := testutil.Redis(t)
+	ctx := t.Context()
+	s := New(c, "default", "test")
+	m := protocol.Message{ID: "j", Task: "task", Payload: []byte("42"), Timeout: time.Second, MaxAttempts: 1, IdempotencyKey: "key", DeduplicationWindow: time.Hour}
+	if _, err := s.Enqueue(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	d := take(t, s)
+	start(t, s, d, 1)
+	if err := c.Del(ctx, s.prefix+"bindings").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Settle(ctx, d.Credential, protocol.Settlement{Action: protocol.Ack}); !errors.Is(err, protocol.ErrProtocol) {
+		t.Fatal(err)
+	}
+	checkState(t, c, s, "running", d.Token)
+	expire(t, c, s)
+	if _, err := s.Claim(ctx, time.Minute); !errors.Is(err, protocol.ErrProtocol) {
+		t.Fatal(err)
+	}
+	checkState(t, c, s, "running", d.Token)
 }

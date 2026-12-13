@@ -39,8 +39,11 @@ func execute(ctx context.Context, s Store, d *protocol.Delivery, opts Options, p
 	if ctx.Err() != nil {
 		return protocol.Settlement{Action: protocol.Release}, nil
 	}
+	if errors.Is(err, ErrUnknownTask) {
+		return protocol.Settlement{Action: protocol.Defer, Delay: 5 * time.Second, Reason: "UnknownTask"}, nil
+	}
 	if err != nil {
-		return protocol.Settlement{Action: protocol.Archive, Reason: summary(err)}, nil
+		return protocol.Settlement{Action: protocol.Archive, Reason: summary(fmt.Errorf("InvalidPayload: %w", err))}, nil
 	}
 
 	// Do not retry the handler. Only the Start request can be repeated.
@@ -51,7 +54,7 @@ func execute(ctx context.Context, s Store, d *protocol.Delivery, opts Options, p
 	if !time.Now().Before(lease.deadline()) {
 		return out, protocol.ErrLeaseLost
 	}
-	run, cancel := context.WithTimeout(ctx, opts.Timeout)
+	run, cancel := context.WithTimeout(ctx, d.Timeout)
 	defer cancel()
 	// A handler ignoring its deadline must not hold a lease indefinitely.
 	stopOnTimeout := context.AfterFunc(run, lease.stop)

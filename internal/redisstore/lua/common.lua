@@ -1,12 +1,14 @@
--- Shared KEYS[1..14] in the order declared by New. All fields are job IDs.
+-- Shared KEYS[1..28] in the order declared by New. Hashes 5..25 use job IDs.
 local ready, delayed, leases, dead, bodies, limits, generations, attempts,
-      deliveries, recoveries, owners, phases, reasons, deferrals = unpack(KEYS)
+      deliveries, recoveries, owners, phases, reasons, deferrals,
+      tasks, timeouts, created, first_defer, previous_errors, scopes, fingerprints, windows,
+      previous_attempts, previous_recoveries, previous_failures, bindings, digests, expirations = unpack(KEYS)
 
 -- Check physical types before a multi-key transition. Redis does not roll
 -- back earlier commands when a script encounters WRONGTYPE.
 local function validate_keys()
-    for i = 1, 14 do
-        local expected = i == 1 and 'list' or (i <= 4 and 'zset' or 'hash')
+    for i = 1, 28 do
+        local expected = i == 1 and 'list' or ((i <= 4 or i == 28) and 'zset' or 'hash')
         local actual = redis.call('TYPE', KEYS[i]).ok
         assert(actual == 'none' or actual == expected, 'unexpected queue key type')
     end
@@ -39,7 +41,7 @@ local function unclaim(id)
 end
 
 local function forget(id)
-    for i = 5, 14 do redis.call('HDEL', KEYS[i], id) end
+    for i = 5, 25 do redis.call('HDEL', KEYS[i], id) end
 end
 
 local function push_ready(id)
@@ -47,7 +49,43 @@ local function push_ready(id)
     redis.call('RPUSH', ready, id)
 end
 
+-- Only terminal jobs have an expiry. Each member names the exact binding
+-- (32 binary bytes of scope followed by job ID), including after body deletion.
+local function bound(scope, now)
+    local id = redis.call('HGET', bindings, scope)
+    if not id then return false end
+    local until_ms = redis.call('ZSCORE', expirations, scope .. id)
+    if until_ms and tonumber(until_ms) <= now then return false end
+    return id
+end
+
+local function cleanup(now)
+    for _, member in ipairs(redis.call('ZRANGEBYSCORE', expirations, '-inf', now, 'LIMIT', 0, 32)) do
+        local scope, id = string.sub(member, 1, 32), string.sub(member, 33)
+        if redis.call('HGET', bindings, scope) == id then
+            redis.call('HDEL', bindings, scope)
+            redis.call('HDEL', digests, scope)
+        end
+        redis.call('ZREM', expirations, member)
+    end
+end
+
+local function bind(scope, id, digest)
+    redis.call('HSET', bindings, scope, id)
+    redis.call('HSET', digests, scope, digest)
+    redis.call('ZREM', expirations, scope .. id)
+end
+
+local function terminal(id, now)
+    local scope = redis.call('HGET', scopes, id)
+    if scope then
+        assert(redis.call('HGET', bindings, scope) == id, 'missing active binding')
+        redis.call('ZADD', expirations, now + number(windows, id), scope .. id)
+    end
+end
+
 local function archive(id, now, reason)
+    terminal(id, now)
     redis.call('HSET', phases, id, 'dead')
     redis.call('HSET', reasons, id, reason)
     redis.call('ZADD', dead, now, id)

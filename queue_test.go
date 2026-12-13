@@ -19,13 +19,12 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func testQueue[T any](t testing.TB, c *redis.Client, name string) *Queue[T] {
-	t.Helper()
-	q, err := New[T](c, name)
+func runTask[T any](ctx context.Context, q *Queue, opts WorkerOptions, handler Handler[T]) error {
+	w, err := NewWorker(q, opts, Define[T]("test").Handle(handler))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	return q
+	return w.Run(ctx)
 }
 
 func mustClaim(t testing.TB, s *redisstore.Store, lease time.Duration) *protocol.Delivery {
@@ -68,39 +67,41 @@ func TestValidation(t *testing.T) {
 	c := redis.NewClient(&redis.Options{})
 	defer c.Close()
 	for _, name := range []string{"", " ", "{a}", "a}", " a"} {
-		if _, err := New[int](c, name); err == nil {
+		if _, err := Define[int]("test").Enqueue(ctx, NewClient(c).Queue(name), 1); err == nil {
 			t.Errorf("accepted %q", name)
 		}
 	}
-	q := testQueue[any](t, c, "test")
-	if _, err := q.Enqueue(ctx, make(chan int)); err == nil {
+	q := NewClient(c).Queue("test")
+	task := Define[any]("test")
+	if _, err := task.Enqueue(ctx, q, make(chan int)); err == nil {
 		t.Fatal("accepted non-JSON job")
 	}
-	for _, opts := range []EnqueueOptions{{MaxAttempts: -1}, {Delay: -1}} {
-		if id, err := q.EnqueueWith(ctx, 1, opts); err == nil || id != "" {
+	for _, opts := range []EnqueueOptions{{MaxAttempts: -1}, {Delay: -1}, {Timeout: -1}, {DeduplicationWindow: 1}, {IdempotencyKey: "  "}, {IdempotencyKey: "k", DeduplicationWindow: -1}} {
+		if id, err := task.EnqueueWith(ctx, q, 1, opts); err == nil || id != "" {
 			t.Errorf("accepted %+v", opts)
 		}
 	}
-	for _, opts := range []WorkerOptions{{Concurrency: -1}, {Timeout: -1}, {Lease: 1}, {MaxPollInterval: -1}} {
+	for _, opts := range []WorkerOptions{{Concurrency: -1}, {LeaseDuration: 1}, {MaxPollInterval: -1}} {
 		if err := opts.defaults(); err == nil {
 			t.Errorf("accepted %+v", opts)
 		}
 	}
-	if err := q.Run(ctx, WorkerOptions{}, nil); err == nil {
+	if _, err := NewWorker(q, WorkerOptions{}, task.Handle(nil)); err == nil {
 		t.Fatal("accepted nil handler")
 	}
 }
 
 func TestFIFOAndDelay(t *testing.T) {
 	ctx, c := t.Context(), testutil.Redis(t)
-	q := testQueue[string](t, c, "mail")
-	other := testQueue[string](t, c, "other")
-	scheduled, err := q.EnqueueWith(ctx, "later", EnqueueOptions{Delay: 200 * time.Millisecond})
+	q := NewClient(c).Queue("mail")
+	task := Define[string]("test")
+	other := NewClient(c).Queue("other")
+	scheduled, err := task.EnqueueWith(ctx, q, "later", EnqueueOptions{Delay: 200 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, body := range []string{"one", "two"} {
-		if _, err := q.Enqueue(ctx, body); err != nil {
+		if _, err := task.Enqueue(ctx, q, body); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -131,8 +132,9 @@ func TestFIFOAndDelay(t *testing.T) {
 
 func TestDeadReplayDiscard(t *testing.T) {
 	ctx, c := t.Context(), testutil.Redis(t)
-	q := testQueue[int](t, c, "jobs")
-	id, err := q.EnqueueWith(ctx, 42, EnqueueOptions{MaxAttempts: 1})
+	q := NewClient(c).Queue("jobs")
+	task := Define[int]("test")
+	id, err := task.EnqueueWith(ctx, q, 42, EnqueueOptions{MaxAttempts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,15 +185,16 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func TestWorkerRetry(t *testing.T) {
 	c := testutil.Redis(t)
-	q := testQueue[int](t, c, "jobs")
+	q := NewClient(c).Queue("jobs")
+	task := Define[int]("test")
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	id, err := q.Enqueue(ctx, 7)
+	id, err := task.Enqueue(ctx, q, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var attempts int
-	err = q.Run(ctx, WorkerOptions{Logger: quiet, MaxPollInterval: 20 * time.Millisecond}, func(ctx context.Context, j Job[int]) error {
+	err = runTask(ctx, q, WorkerOptions{Logger: quiet, MaxPollInterval: 20 * time.Millisecond}, func(ctx context.Context, j Job[int]) error {
 		attempts++
 		if j.ID != id || j.Payload != 7 || j.Attempt != attempts {
 			t.Errorf("unexpected job %+v", j)
@@ -210,31 +213,32 @@ func TestWorkerRetry(t *testing.T) {
 
 func TestPermanentFailureAndTimeout(t *testing.T) {
 	c := testutil.Redis(t)
-	q := testQueue[string](t, c, "jobs")
+	q := NewClient(c).Queue("jobs")
+	task := Define[string]("test")
 	ctx := t.Context()
-	opts := WorkerOptions{Lease: time.Second, Timeout: 50 * time.Millisecond, Logger: quiet}
+	opts := worker.Options{Lease: time.Second, Logger: quiet}
 	for _, tc := range []struct {
 		payload any
 		want    string
 	}{
 		{"invalid", "broken"}, {"timeout", "deadline exceeded"}, {123, "decode payload"},
 	} {
-		producer := testQueue[any](t, c, "jobs")
+		producer := Define[any]("test")
 		max := 5
 		if tc.payload == "timeout" {
 			max = 1
 		}
-		id, err := producer.EnqueueWith(ctx, tc.payload, EnqueueOptions{MaxAttempts: max})
+		id, err := producer.EnqueueWith(ctx, q, tc.payload, EnqueueOptions{MaxAttempts: max, Timeout: 50 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := worker.Execute(ctx, q.store, mustClaim(t, q.store, opts.Lease), worker.Options(opts), prepare(func(ctx context.Context, job Job[string]) error {
+		if err := worker.Execute(ctx, q.store, mustClaim(t, q.store, opts.Lease), opts, task.Handle(func(ctx context.Context, job Job[string]) error {
 			if job.Payload == "invalid" {
 				return fmt.Errorf("broken: %w", ErrNoRetry)
 			}
 			<-ctx.Done()
 			return ctx.Err()
-		})); err != nil {
+		}).prepare); err != nil {
 			t.Fatal(err)
 		}
 		jobs, err := q.Dead(ctx, 1)
@@ -253,14 +257,15 @@ func TestPermanentFailureAndTimeout(t *testing.T) {
 
 func TestHeartbeatAndShutdown(t *testing.T) {
 	c := testutil.Redis(t)
-	q := testQueue[int](t, c, "jobs")
+	q := NewClient(c).Queue("jobs")
+	task := Define[int]("test")
 	ctx, stop := context.WithTimeout(t.Context(), 4*time.Second)
 	defer stop()
-	id, err := q.EnqueueWith(ctx, 42, EnqueueOptions{MaxAttempts: 1})
+	id, err := task.EnqueueWith(ctx, q, 42, EnqueueOptions{MaxAttempts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = q.Run(ctx, WorkerOptions{Lease: 180 * time.Millisecond}, func(ctx context.Context, j Job[int]) error {
+	err = runTask(ctx, q, WorkerOptions{LeaseDuration: 180 * time.Millisecond}, func(ctx context.Context, j Job[int]) error {
 		time.Sleep(420 * time.Millisecond)
 		if d, err := q.store.Claim(ctx, time.Second); err != nil || d != nil {
 			t.Error(d, err)
@@ -284,11 +289,12 @@ func TestHeartbeatAndShutdown(t *testing.T) {
 func TestCompetingWorkers(t *testing.T) {
 	c := testutil.Redis(t)
 	const count = 100
-	producer := testQueue[int](t, c, "jobs")
+	q := NewClient(c).Queue("jobs")
+	task := Define[int]("test")
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	for i := range count {
-		if _, err := producer.Enqueue(ctx, i); err != nil {
+		if _, err := task.Enqueue(ctx, q, i); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,10 +304,10 @@ func TestCompetingWorkers(t *testing.T) {
 	for range 2 {
 		client := redis.NewClient(c.Options())
 		defer client.Close()
-		q := testQueue[int](t, client, "jobs")
+		q := NewClient(client).Queue("jobs")
 		wg.Go(func() {
 			var active atomic.Int32
-			err := q.Run(ctx, WorkerOptions{Concurrency: 4}, func(ctx context.Context, j Job[int]) error {
+			err := runTask(ctx, q, WorkerOptions{Concurrency: 4}, func(ctx context.Context, j Job[int]) error {
 				if active.Add(1) > 4 {
 					t.Error("concurrency exceeded")
 				}
@@ -329,19 +335,20 @@ func TestCompetingWorkers(t *testing.T) {
 
 func TestLostLeaseCancelsHandler(t *testing.T) {
 	c := testutil.Redis(t)
-	q := testQueue[int](t, c, "lost")
+	q := NewClient(c).Queue("lost")
+	task := Define[int]("test")
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 	defer stop()
-	id, err := q.Enqueue(ctx, 42)
+	id, err := task.Enqueue(ctx, q, 42)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lease := 300 * time.Millisecond
 	d := mustClaim(t, q.store, lease)
-	opts := WorkerOptions{Lease: lease, Timeout: 2 * time.Second, Logger: quiet}
-	err = worker.Execute(ctx, q.store, d, worker.Options(opts), prepare(func(handlerCtx context.Context, j Job[int]) error {
+	opts := worker.Options{Lease: lease, Logger: quiet}
+	err = worker.Execute(ctx, q.store, d, opts, task.Handle(func(handlerCtx context.Context, j Job[int]) error {
 		// Force a takeover while the first handler is running.
-		keys, err := c.Keys(ctx, "gantry:v2:*:leases").Result()
+		keys, err := c.Keys(ctx, "gantry:v3:*:leases").Result()
 		if err != nil || len(keys) != 1 {
 			t.Fatal(keys, err)
 		}
@@ -355,7 +362,7 @@ func TestLostLeaseCancelsHandler(t *testing.T) {
 		}
 		ack(t, q.store, next)
 		return nil
-	}))
+	}).prepare)
 	if !errors.Is(err, protocol.ErrLeaseLost) {
 		t.Fatal(err)
 	}
@@ -364,11 +371,11 @@ func TestLostLeaseCancelsHandler(t *testing.T) {
 
 func TestClaimFailureStopsRun(t *testing.T) {
 	c := testutil.Redis(t)
-	q := testQueue[int](t, c, "jobs")
+	q := NewClient(c).Queue("jobs")
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err := q.Run(t.Context(), WorkerOptions{}, func(context.Context, Job[int]) error {
+	err := runTask(t.Context(), q, WorkerOptions{}, func(context.Context, Job[int]) error {
 		t.Error("handler should not run")
 		return nil
 	})
@@ -381,11 +388,12 @@ func TestClaimFailureStopsRun(t *testing.T) {
 // a local Unix socket. It excludes polling and handler execution.
 func BenchmarkRoundTrip(b *testing.B) {
 	c := testutil.Redis(b)
-	q := testQueue[string](b, c, "jobs")
+	q := NewClient(c).Queue("jobs")
+	task := Define[string]("test")
 	ctx := b.Context()
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := q.Enqueue(ctx, "hello"); err != nil {
+		if _, err := task.Enqueue(ctx, q, "hello"); err != nil {
 			b.Fatal(err)
 		}
 		d, err := q.store.Claim(ctx, time.Minute)

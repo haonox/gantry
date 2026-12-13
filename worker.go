@@ -22,8 +22,7 @@ type Handler[T any] func(context.Context, Job[T]) error
 // WorkerOptions configures one call to Run. Zero values select defaults.
 type WorkerOptions struct {
 	Concurrency     int           // Maximum active handlers, default 1.
-	Lease           time.Duration // Renewed every third of the lease, default 30 seconds.
-	Timeout         time.Duration // Per-attempt context timeout, default 30 minutes.
+	LeaseDuration   time.Duration // Renewed every third of the lease, default 30 seconds.
 	MaxPollInterval time.Duration // Maximum idle wait, default 500 ms.
 	Logger          *slog.Logger  // Defaults to slog.Default().
 }
@@ -32,11 +31,8 @@ func (o *WorkerOptions) defaults() error {
 	if o.Concurrency == 0 {
 		o.Concurrency = 1
 	}
-	if o.Lease == 0 {
-		o.Lease = 30 * time.Second
-	}
-	if o.Timeout == 0 {
-		o.Timeout = 30 * time.Minute
+	if o.LeaseDuration == 0 {
+		o.LeaseDuration = 30 * time.Second
 	}
 	if o.MaxPollInterval == 0 {
 		o.MaxPollInterval = 500 * time.Millisecond
@@ -44,29 +40,31 @@ func (o *WorkerOptions) defaults() error {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	if o.Concurrency < 1 || o.Lease < 30*time.Millisecond || o.Timeout < 0 || o.MaxPollInterval < time.Millisecond {
+	if o.Concurrency < 1 || o.LeaseDuration < 30*time.Millisecond || o.MaxPollInterval < time.Millisecond {
 		return errors.New("gantry: invalid worker options (minimum lease 30ms, minimum poll interval 1ms)")
 	}
 	return nil
 }
 
-// Run claims one delivery per available slot and waits for handlers on cancellation.
-// Once Start has granted an attempt, even an interrupted handler consumes it.
-// Claim errors stop Run. A failed settlement is retried without rerunning the handler.
-func (q *Queue[T]) Run(ctx context.Context, opts WorkerOptions, handler Handler[T]) error {
-	if handler == nil {
-		return errors.New("gantry: nil handler")
-	}
-	if err := opts.defaults(); err != nil {
-		return err
-	}
-	opts.Logger = opts.Logger.With("queue", q.name)
-	return worker.Run(ctx, q.store, worker.Options(opts), prepare(handler))
+// Registration binds one typed handler to its task.
+type Registration struct {
+	name    string
+	prepare worker.Prepare
+	err     error
 }
 
-func prepare[T any](handler Handler[T]) worker.Prepare {
-	return func(d *protocol.Delivery) (worker.Invoke, error) {
-		job := Job[T]{ID: d.ID, Generation: d.Generation}
+// Handle wraps the typed handler. Decoding happens before Start.
+func (t Task[T]) Handle(handler Handler[T]) Registration {
+	r := Registration{name: t.name, err: t.validate()}
+	if handler == nil {
+		r.err = errors.New("gantry: nil handler")
+		return r
+	}
+	r.prepare = func(d *protocol.Delivery) (worker.Invoke, error) {
+		job := Job[T]{
+			ID: d.ID, Task: d.Task, Queue: d.Queue, Generation: d.Generation,
+			MaxAttempts: d.MaxAttempts, Timeout: d.Timeout, CreatedAt: d.CreatedAt,
+		}
 		if err := json.Unmarshal(d.Payload, &job.Payload); err != nil {
 			return nil, fmt.Errorf("decode payload: %w", err)
 		}
@@ -75,4 +73,60 @@ func prepare[T any](handler Handler[T]) worker.Prepare {
 			return handler(ctx, job)
 		}, nil
 	}
+	return r
+}
+
+// Worker serves one queue with a shared concurrency limit and immutable handlers.
+type Worker struct {
+	queue    *Queue
+	opts     worker.Options
+	handlers map[string]worker.Prepare
+}
+
+// NewWorker binds a single queue. Passing a Client consumes its default
+// queue only, independent of producer routes.
+func NewWorker(dest Destination, opts WorkerOptions, regs ...Registration) (*Worker, error) {
+	q, err := resolve(dest, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := opts.defaults(); err != nil {
+		return nil, err
+	}
+	if len(regs) == 0 {
+		return nil, errors.New("gantry: worker requires at least one handler")
+	}
+	handlers := make(map[string]worker.Prepare, len(regs))
+	for _, r := range regs {
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.prepare == nil {
+			return nil, errors.New("gantry: empty registration")
+		}
+		if _, ok := handlers[r.name]; ok {
+			return nil, fmt.Errorf("gantry: duplicate handler for %q", r.name)
+		}
+		handlers[r.name] = r.prepare
+	}
+	return &Worker{queue: q, handlers: handlers, opts: worker.Options{
+		Concurrency: opts.Concurrency, Lease: opts.LeaseDuration, MaxPollInterval: opts.MaxPollInterval, Logger: opts.Logger.With("queue", q.name),
+	}}, nil
+}
+
+func (w *Worker) prepare(d *protocol.Delivery) (worker.Invoke, error) {
+	prepare, ok := w.handlers[d.Task]
+	if !ok {
+		return nil, worker.ErrUnknownTask
+	}
+	return prepare(d)
+}
+
+// Run claims work until cancellation or an unrecoverable error, then waits
+// for in-flight handlers. Handlers must honor context cancellation.
+func (w *Worker) Run(ctx context.Context) error {
+	if w == nil || w.queue == nil {
+		return errors.New("gantry: uninitialized worker")
+	}
+	return worker.Run(ctx, w.queue.store, w.opts, w.prepare)
 }

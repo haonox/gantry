@@ -1,4 +1,4 @@
-// Package redisstore implements Gantry's single-queue Redis v2 protocol.
+// Package redisstore implements Gantry's single-queue Redis v3 protocol.
 package redisstore
 
 import (
@@ -48,20 +48,23 @@ const (
 type Store struct {
 	client redis.Scripter
 	prefix string
+	queue  string
 	keys   []string
 }
 
 func New(client redis.Scripter, namespace, queue string) *Store {
 	encode := base64.RawURLEncoding.EncodeToString
-	prefix := "gantry:v2:{" + encode([]byte(namespace)) + ":" + encode([]byte(queue)) + "}:"
+	prefix := "gantry:v3:{" + encode([]byte(namespace)) + ":" + encode([]byte(queue)) + "}:"
 	keys := []string{
 		"ready", "delayed", "leases", "dead", "bodies", "limits", "generations",
 		"attempts", "deliveries", "recoveries", "owners", "phases", "reasons", "deferrals",
+		"tasks", "timeouts", "created", "firstDefer", "previousErrors", "scopes", "fingerprints", "windows",
+		"previousAttempts", "previousRecoveries", "previousFailures", "bindings", "digests", "expirations",
 	}
 	for i := range keys {
 		keys[i] = prefix + keys[i]
 	}
-	return &Store{client: client, prefix: prefix, keys: keys}
+	return &Store{client: client, prefix: prefix, queue: queue, keys: keys}
 }
 
 // extra returns a fresh slice. Different deliveries share the immutable base keys.
@@ -87,23 +90,6 @@ func writeError(op string, err error) error {
 	return fmt.Errorf("%w: %s: %w", protocol.ErrUnknown, op, err)
 }
 
-func (s *Store) Enqueue(ctx context.Context, m protocol.Message) error {
-	if m.ID == "" || m.Delay < 0 || m.MaxAttempts < 1 || m.MaxAttempts > 1<<31-1 {
-		return invalid("enqueue arguments")
-	}
-	result, err := enqueueScript.Run(ctx, s.client, s.keys, m.ID, m.Payload, m.MaxAttempts, millis(m.Delay)).Int()
-	if err != nil {
-		return writeError("enqueue", err)
-	}
-	if result == 0 {
-		return protocol.ErrConflict
-	}
-	if result != 1 {
-		return invalid("enqueue reply")
-	}
-	return nil
-}
-
 func (s *Store) Claim(ctx context.Context, lease time.Duration) (*protocol.Delivery, error) {
 	if lease <= 0 {
 		return nil, invalid("claim lease")
@@ -118,18 +104,25 @@ func (s *Store) Claim(ctx context.Context, lease time.Duration) (*protocol.Deliv
 	if err != nil {
 		return nil, writeError("claim", err)
 	}
-	if len(row) != 5 || row[0] == "" {
+	if len(row) != 9 || row[0] == "" || row[5] == "" {
 		return nil, invalid("claim reply")
 	}
 	gen, e1 := strconv.ParseInt(row[2], 10, 64)
 	deliveries, e2 := strconv.ParseInt(row[3], 10, 64)
 	recoveries, e3 := strconv.Atoi(row[4])
+	timeout, e4 := strconv.ParseInt(row[6], 10, 64)
+	max, e5 := strconv.Atoi(row[7])
+	created, e6 := strconv.ParseInt(row[8], 10, 64)
+	if e4 != nil || e5 != nil || e6 != nil || timeout <= 0 || max < 1 || max > 1<<31-1 || created <= 0 {
+		return nil, invalid("claim metadata")
+	}
 	if e1 != nil || e2 != nil || e3 != nil || gen < 1 || deliveries < 1 || recoveries < 0 {
 		return nil, invalid("claim counters")
 	}
 	return &protocol.Delivery{
 		Credential: protocol.Credential{ID: row[0], Generation: gen, Token: token},
-		Payload:    []byte(row[1]), Deliveries: deliveries, Recoveries: recoveries,
+		Task:       row[5], Queue: s.queue, Timeout: time.Duration(timeout), MaxAttempts: max, CreatedAt: time.UnixMilli(created),
+		Payload: []byte(row[1]), Deliveries: deliveries, Recoveries: recoveries,
 		SafeUntil: protocol.SafeDeadline(sent, lease),
 	}, nil
 }

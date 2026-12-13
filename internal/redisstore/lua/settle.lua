@@ -1,8 +1,8 @@
--- KEYS[15]: receipt scoped to this credential.
+-- KEYS[#KEYS]: receipt scoped to this credential.
 -- ARGV: ID, generation, token, action, delay ms, reason, fingerprint, receipt TTL ms, read-only (0/1).
 -- Return {committed|duplicate, state, due ms} or {lost|conflict|unknown}.
 local id, action, delay, reason = ARGV[1], ARGV[4], tonumber(ARGV[5]), ARGV[6]
-local receipt, digest = KEYS[15], ARGV[7]
+local receipt, digest = KEYS[#KEYS], ARGV[7]
 local prior = redis.call('HMGET', receipt, 'digest', 'state', 'due')
 if prior[1] then
     if prior[1] ~= digest then return {'conflict'} end
@@ -29,14 +29,15 @@ elseif action == 'archive' then
 elseif action == 'retry' and phase == 'running' then
     state = number(attempts, id) >= number(limits, id) and 'dead' or 'retrying'
 elseif action == 'defer' and phase == 'leased' then
-    local count = redis.call('HINCRBY', deferrals, id, 1)
-    state = count >= 3 and 'dead' or 'retrying'
+    local count = number(deferrals, id) + 1
+    local first = count == 1 and now or number(first_defer, id)
+    state = (count >= 3 or now - first >= 60000) and 'dead' or 'retrying'
 else
     return {'conflict'}
 end
 
-unclaim(id)
 if state == 'completed' then
+    terminal(id, now)
     forget(id)
 elseif state == 'ready' then
     push_ready(id)
@@ -47,6 +48,11 @@ else
     redis.call('HSET', reasons, id, reason)
     schedule(id, due, 'retrying')
 end
+if action == 'defer' then
+    redis.call('HINCRBY', deferrals, id, 1)
+    redis.call('HSETNX', first_defer, id, now)
+end
+unclaim(id)
 redis.call('HSET', receipt, 'digest', digest, 'state', state, 'due', due, 'at', now)
 redis.call('PEXPIRE', receipt, ARGV[8])
 return {'committed', state, tostring(due)}

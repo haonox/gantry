@@ -193,13 +193,13 @@ func TestCorruptReadyDoesNotPop(t *testing.T) {
 func TestSameClaimRequest(t *testing.T) {
 	c, s := fixture(t, 1)
 	ctx := t.Context()
-	if err := s.Enqueue(ctx, protocol.Message{ID: "other", Payload: []byte("0"), MaxAttempts: 1}); err != nil {
+	if _, err := s.Enqueue(ctx, protocol.Message{Task: "test", Timeout: time.Second, ID: "other", Payload: []byte("0"), MaxAttempts: 1}); err != nil {
 		t.Fatal(err)
 	}
 	keys := s.extra("claim:fixed")
 	for range 2 {
 		row, err := claimScript.Run(ctx, c, keys, "token", 60000, recoveryLimit).StringSlice()
-		if err != nil || len(row) != 5 || row[0] != "j" || row[3] != "1" {
+		if err != nil || len(row) != 9 || row[0] != "j" || row[3] != "1" {
 			t.Fatal(row, err)
 		}
 	}
@@ -207,4 +207,30 @@ func TestSameClaimRequest(t *testing.T) {
 		t.Fatal(next)
 	}
 	checkState(t, c, s, "leased", "token")
+}
+
+func TestEnqueueLostReply(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		ctx := t.Context()
+		c, s := fixture(t, 1)
+		if err := enqueueScript.Load(ctx, c).Err(); err != nil {
+			t.Fatal(err)
+		}
+		s.client = &dropReply{Scripter: c, before: before}
+		m := protocol.Message{Task: "charge", ID: "candidate", Payload: []byte("42"), MaxAttempts: 1, Timeout: time.Minute, IdempotencyKey: "order", DeduplicationWindow: time.Hour}
+		if id, err := s.Enqueue(ctx, m); id != m.ID || !errors.Is(err, protocol.ErrUnknown) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(id, err)
+		}
+		want := m.ID
+		m.ID = "retry"
+		if before {
+			want = m.ID
+		}
+		if id, err := s.Enqueue(ctx, m); err != nil || id != want {
+			t.Fatal(id, err, want)
+		}
+		if ids, err := c.LRange(ctx, s.prefix+"ready", 0, -1).Result(); err != nil || len(ids) != 2 || ids[0] != "j" || ids[1] != want {
+			t.Fatal(ids, err)
+		}
+	}
 }

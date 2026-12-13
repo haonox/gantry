@@ -1,79 +1,39 @@
-// Package gantry runs typed background jobs on Redis. All producers and
-// consumers of a named queue must agree on the JSON representation of T.
 package gantry
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/haonox/gantry/internal/protocol"
 	"github.com/haonox/gantry/internal/redisstore"
-	"github.com/redis/go-redis/v9"
 )
 
-// Queue is safe for concurrent use. Its Redis connection belongs to the caller.
-type Queue[T any] struct {
+// Queue is a reusable handle to one queue. Different tasks may share it.
+type Queue struct {
 	name  string
 	store *redisstore.Store
 }
 
-// New binds a queue to a Redis client without connecting to Redis.
-// Braces are reserved for Redis Cluster hash tags.
-func New[T any](client redis.Scripter, name string) (*Queue[T], error) {
-	if client == nil {
-		return nil, errors.New("gantry: nil Redis client")
+// Name returns the queue name.
+func (q *Queue) Name() string { return q.name }
+
+func (q *Queue) destination(_ string) (*Queue, error) {
+	if q == nil || q.store == nil {
+		return nil, errors.New("gantry: invalid queue")
 	}
-	if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, "{}") {
-		return nil, errors.New("gantry: expected a nonempty queue name without braces or surrounding whitespace")
-	}
-	return &Queue[T]{name: name, store: redisstore.New(client, "default", name)}, nil
+	return q, nil
 }
 
-// Job identifies a delivery. ID stays the same across retries and replays.
-type Job[T any] struct {
-	ID         string
-	Attempt    int // Starts at 1. Replay resets the counter.
-	Payload    T
-	Generation int64 // Starts at 1. Replay opens the next generation.
-}
-
-// EnqueueOptions are persisted with a job, independently of worker settings.
-type EnqueueOptions struct {
-	Delay       time.Duration // Minimum wait before the first attempt.
-	MaxAttempts int           // Includes the first Start grant. Zero means 5.
-}
-
-// Enqueue schedules a job for immediate processing using default options.
-func (q *Queue[T]) Enqueue(ctx context.Context, payload T) (string, error) {
-	return q.EnqueueWith(ctx, payload, EnqueueOptions{})
-}
-
-// EnqueueWith returns the job ID and any error from Redis. On transport
-// errors the job may already have been accepted, so the ID is still returned.
-func (q *Queue[T]) EnqueueWith(ctx context.Context, payload T, opts EnqueueOptions) (string, error) {
-	if opts.Delay < 0 || opts.MaxAttempts < 0 || opts.MaxAttempts > 1<<31-1 {
-		return "", errors.New("gantry: invalid delay or attempt limit")
-	}
-	if opts.MaxAttempts == 0 {
-		opts.MaxAttempts = 5
-	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("gantry: encode job: %w", err)
-	}
-	id := rand.Text()
-	return id, q.store.Enqueue(ctx, protocol.Message{ID: id, Payload: data, Delay: opts.Delay, MaxAttempts: opts.MaxAttempts})
-}
+// ErrIdempotencyConflict means a key is bound to a different request or job.
+var ErrIdempotencyConflict = protocol.ErrIdempotencyConflict
 
 // DeadJob holds a failed delivery. Payload is raw JSON so a schema change
 // cannot prevent inspection of older jobs.
 type DeadJob struct {
 	ID         string
+	Task       string
 	Payload    json.RawMessage
 	Generation int64
 	Attempts   int
@@ -81,10 +41,19 @@ type DeadJob struct {
 	Recoveries int
 	Error      string
 	FailedAt   time.Time
+
+	// Only the immediately preceding generation is retained.
+	PreviousError      string
+	PreviousAttempts   int
+	PreviousRecoveries int
+	PreviousFailedAt   time.Time
 }
 
 // Dead returns up to limit dead jobs, newest first. Limit must be 1 through 100.
-func (q *Queue[T]) Dead(ctx context.Context, limit int) ([]DeadJob, error) {
+func (q *Queue) Dead(ctx context.Context, limit int) ([]DeadJob, error) {
+	if _, err := q.destination(""); err != nil {
+		return nil, err
+	}
 	if limit < 1 || limit > 100 {
 		return nil, errors.New("gantry: dead job limit must be between 1 and 100")
 	}
@@ -103,8 +72,12 @@ var ErrOutcomeUnknown = protocol.ErrUnknown
 var ErrConflict = protocol.ErrConflict
 
 // Replay starts a new generation with the same ID and a fresh attempt budget.
+// Replay returns ErrIdempotencyConflict if a different job owns the key.
 // Pass the generation observed in Dead. Omitting it targets generation 1 only.
-func (q *Queue[T]) Replay(ctx context.Context, id string, expected ...int64) (bool, error) {
+func (q *Queue) Replay(ctx context.Context, id string, expected ...int64) (bool, error) {
+	if _, err := q.destination(""); err != nil {
+		return false, err
+	}
 	gen, err := generation(expected)
 	if err != nil {
 		return false, err
@@ -112,8 +85,12 @@ func (q *Queue[T]) Replay(ctx context.Context, id string, expected ...int64) (bo
 	return q.store.Replay(ctx, id, gen)
 }
 
-// Discard permanently removes the expected dead generation. The default is 1.
-func (q *Queue[T]) Discard(ctx context.Context, id string, expected ...int64) (bool, error) {
+// Discard removes the expected dead generation without shortening its
+// deduplication window. The default generation is 1.
+func (q *Queue) Discard(ctx context.Context, id string, expected ...int64) (bool, error) {
+	if _, err := q.destination(""); err != nil {
+		return false, err
+	}
 	gen, err := generation(expected)
 	if err != nil {
 		return false, err

@@ -51,10 +51,10 @@ func (s *faulty) Lookup(ctx context.Context, c protocol.Credential, out protocol
 func setup(t *testing.T) (*faulty, *protocol.Delivery, worker.Options) {
 	t.Helper()
 	s := &faulty{Store: redisstore.New(testutil.Redis(t), "default", "test")}
-	if err := s.Enqueue(t.Context(), protocol.Message{ID: "job", Payload: []byte("42"), MaxAttempts: 2}); err != nil {
+	if _, err := s.Enqueue(t.Context(), protocol.Message{Task: "test", Timeout: time.Second, ID: "job", Payload: []byte("42"), MaxAttempts: 2}); err != nil {
 		t.Fatal(err)
 	}
-	opts := worker.Options{Lease: time.Second, Timeout: time.Second, Logger: slog.Default()}
+	opts := worker.Options{Lease: time.Second, Logger: slog.Default()}
 	d, err := s.Claim(t.Context(), opts.Lease)
 	if err != nil || d == nil {
 		t.Fatal(d, err)

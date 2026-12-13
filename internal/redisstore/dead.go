@@ -16,10 +16,11 @@ func (s *Store) Dead(ctx context.Context, limit int) ([]protocol.DeadJob, error)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows)%8 != 0 || len(rows) > 8*limit {
+	const width = 13
+	if len(rows)%width != 0 || len(rows) > width*limit {
 		return nil, invalid("dead reply")
 	}
-	jobs := make([]protocol.DeadJob, 0, len(rows)/8)
+	jobs := make([]protocol.DeadJob, 0, len(rows)/width)
 	for len(rows) > 0 {
 		gen, e1 := strconv.ParseInt(rows[2], 10, 64)
 		attempts, e2 := strconv.Atoi(rows[3])
@@ -30,11 +31,23 @@ func (s *Store) Dead(ctx context.Context, limit int) ([]protocol.DeadJob, error)
 			gen < 1 || attempts < 0 || deliveries < 1 || recoveries < 0 || failed <= 0 {
 			return nil, invalid("dead counters")
 		}
+		prevAttempts, e6 := strconv.Atoi(rows[10])
+		prevRecoveries, e7 := strconv.Atoi(rows[11])
+		previous, e8 := strconv.ParseInt(rows[12], 10, 64)
+		if rows[8] == "" || e6 != nil || e7 != nil || e8 != nil || prevAttempts < 0 || prevRecoveries < 0 || previous < 0 || (gen > 1) != (previous > 0) {
+			return nil, invalid("dead history")
+		}
+		var prevFailedAt time.Time
+		if previous > 0 {
+			prevFailedAt = time.UnixMilli(previous)
+		}
 		jobs = append(jobs, protocol.DeadJob{
+			Task: rows[8], PreviousError: rows[9], PreviousFailedAt: prevFailedAt,
+			PreviousAttempts: prevAttempts, PreviousRecoveries: prevRecoveries,
 			ID: rows[0], Payload: []byte(rows[1]), Generation: gen, Attempts: attempts,
 			Deliveries: deliveries, Recoveries: recoveries, Error: rows[6], FailedAt: time.UnixMilli(failed),
 		})
-		rows = rows[8:]
+		rows = rows[width:]
 	}
 	return jobs, nil
 }
@@ -53,6 +66,8 @@ func (s *Store) resolve(ctx context.Context, id string, generation int64, action
 		return false, writeError(action, err)
 	}
 	switch n {
+	case -2:
+		return false, protocol.ErrIdempotencyConflict
 	case -1:
 		return false, protocol.ErrConflict
 	case 0, 1:
