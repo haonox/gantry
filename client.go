@@ -1,5 +1,3 @@
-// Package gantry runs typed background jobs on Redis. A task name identifies
-// its JSON schema. A queue groups tasks that share execution capacity.
 package gantry
 
 import (

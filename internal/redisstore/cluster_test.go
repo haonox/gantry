@@ -10,7 +10,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// T11. A real cluster-enabled node validates every declared script key,
+// A real cluster-enabled node validates every declared script key,
 // including the per-request marker and per-delivery receipt.
 func TestClusterScriptSlots(t *testing.T) {
 	if testing.Short() {
@@ -43,13 +43,22 @@ func TestClusterScriptSlots(t *testing.T) {
 		t.Fatal(stats, err)
 	}
 	broken := New(n.Client, "tenant:one", "mail")
-	broken.keys[0] = "gantry:v3:{different}:ready"
+	broken.keys[0] = "gantry:v4:{different}:ready"
 	if _, err := broken.Claim(ctx, time.Minute); !errors.Is(err, protocol.ErrProtocol) || !redis.HasErrorPrefix(err, "CROSSSLOT") {
 		t.Fatal(err)
 	}
-	b := take(t, s)
-	start(t, s, b, 1)
-	if _, err := s.Settle(ctx, b.Credential, protocol.Settlement{Action: protocol.Ack}); err != nil {
+	m.ID, m.IdempotencyKey = "second", "second"
+	if _, err := s.Enqueue(ctx, m); err != nil {
 		t.Fatal(err)
+	}
+	batch, err := s.Poll(ctx, time.Minute, protocol.DeadRetention{}, 4)
+	if err != nil || len(batch.Deliveries) != 2 {
+		t.Fatal(batch, err)
+	}
+	for _, b := range batch.Deliveries {
+		start(t, s, b, 1)
+		if _, err := s.Settle(ctx, b.Credential, protocol.Settlement{Action: protocol.Ack}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

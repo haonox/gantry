@@ -8,7 +8,7 @@ assert(failed and redis.call('HEXISTS', bodies, id) == 1 and number(generations,
 assert(action == 'replay' or action == 'discard', 'invalid resolution')
 if action == 'replay' then
     local reason = redis.call('HGET', reasons, id)
-    local started, recovered = number(attempts, id), number(recoveries, id)
+    local started, recovered = number(metadata, attempts..id), number(metadata, recoveries..id)
     assert(reason, 'missing dead reason')
     local scope = redis.call('HGET', scopes, id)
     if scope then
@@ -23,7 +23,7 @@ if action == 'replay' then
     redis.call('HSET', previous_recoveries, id, recovered)
     redis.call('HSET', previous_failures, id, failed)
     redis.call('HINCRBY', generations, id, 1)
-    for _, key in ipairs({attempts, recoveries, deferrals}) do redis.call('HSET', key, id, 0) end
+    redis.call('HSET', metadata, attempts..id, 0, recoveries..id, 0, deferrals..id, 0)
     redis.call('HDEL', reasons, id)
     redis.call('HDEL', first_defer, id)
     push_ready(id, now_ms())

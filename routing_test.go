@@ -54,7 +54,7 @@ func TestInvalidDefinitionsAndRoutes(t *testing.T) {
 	expectEmpty(t, c)
 }
 
-// T01. Exact routes are producer-only. Multiple task types share the same worker.
+// Exact routes are producer-only. Multiple task types share the same worker.
 func TestRoutingAndTypedDispatch(t *testing.T) {
 	c := testutil.Redis(t)
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)

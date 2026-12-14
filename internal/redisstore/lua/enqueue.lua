@@ -22,14 +22,10 @@ if scope ~= '' then
     bind(scope, id, digest)
 end
 redis.call('HSET', bodies, id, body)
-redis.call('HSET', tasks, id, task)
-redis.call('HSET', timeouts, id, timeout)
-redis.call('HSET', created, id, now)
-redis.call('HSET', limits, id, max)
 redis.call('HSET', generations, id, 1)
-for _, key in ipairs({attempts, deliveries, recoveries, deferrals}) do
-    redis.call('HSET', key, id, 0)
-end
+redis.call('HSET', metadata, attributes..id, now..':'..timeout..':'..task,
+           limits..id, max, attempts..id, 0, deliveries..id, 0,
+           recoveries..id, 0, deferrals..id, 0)
 if delay > 0 then
     schedule(id, now + delay, 'scheduled')
 else

@@ -24,7 +24,7 @@ type runtimeStore struct {
 	pollFailure error
 }
 
-func (s *runtimeStore) Poll(ctx context.Context, lease time.Duration, _ protocol.DeadRetention) (protocol.Poll, error) {
+func (s *runtimeStore) Poll(ctx context.Context, lease time.Duration, _ protocol.DeadRetention, _ int) (protocol.Poll, error) {
 	s.polls++
 	if s.pollFailure != nil {
 		err := s.pollFailure
@@ -35,10 +35,10 @@ func (s *runtimeStore) Poll(ctx context.Context, lease time.Duration, _ protocol
 		return protocol.Poll{Wait: -1}, nil
 	}
 	s.jobs--
-	return protocol.Poll{Delivery: &protocol.Delivery{
+	return protocol.Poll{Deliveries: []*protocol.Delivery{{
 		Credential: protocol.Credential{ID: fmt.Sprint(s.polls), Token: fmt.Sprint(s.polls), Generation: 1},
 		Timeout:    time.Minute, SafeUntil: protocol.SafeDeadline(time.Now(), lease),
-	}}, nil
+	}}}, nil
 }
 func (s *runtimeStore) Start(context.Context, protocol.Credential) (int, error) { return 1, nil }
 func (s *runtimeStore) RenewBatch(_ context.Context, b []protocol.Credential, _ time.Duration) ([]bool, error) {
@@ -305,10 +305,10 @@ type stoppingStore struct {
 	entered, finish chan struct{}
 }
 
-func (s *stoppingStore) Poll(ctx context.Context, lease time.Duration, r protocol.DeadRetention) (protocol.Poll, error) {
+func (s *stoppingStore) Poll(ctx context.Context, lease time.Duration, r protocol.DeadRetention, limit int) (protocol.Poll, error) {
 	close(s.entered)
 	<-s.finish // A successful Claim reply crosses the shutdown request.
-	return s.runtimeStore.Poll(ctx, lease, r)
+	return s.runtimeStore.Poll(ctx, lease, r, limit)
 }
 
 func TestShutdownDuringClaim(t *testing.T) {
@@ -342,7 +342,7 @@ type idleStore struct {
 	polled []time.Time
 }
 
-func (s *idleStore) Poll(context.Context, time.Duration, protocol.DeadRetention) (protocol.Poll, error) {
+func (s *idleStore) Poll(context.Context, time.Duration, protocol.DeadRetention, int) (protocol.Poll, error) {
 	s.polled = append(s.polled, time.Now())
 	if len(s.delays) == 0 {
 		s.stop()

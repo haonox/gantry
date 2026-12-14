@@ -1,0 +1,12 @@
+# Local Go builds and diagnostics
+/bin/
+*.test
+*.prof
+/coverage.out
+/coverage.html
+/go.work
+/go.work.sum
+
+# Local Redis data
+/dump.rdb
+/appendonlydir/

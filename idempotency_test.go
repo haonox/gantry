@@ -11,7 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// T06. Use independent Redis pools and a shared business request.
+// Use independent Redis pools and a shared business request.
 func TestConcurrentIdempotentEnqueue(t *testing.T) {
 	ctx, c := t.Context(), testutil.Redis(t)
 	task := Define[int]("charge")
@@ -176,7 +176,7 @@ func TestTerminalWindow(t *testing.T) {
 	}
 }
 
-// T07. Exercise a second death, stale management requests, and a late ACK.
+// Exercise a second death, stale management requests, and a late ACK.
 func TestReplayBindingAndHistory(t *testing.T) {
 	for _, mode := range []string{"active", "expired", "reassigned"} {
 		t.Run(mode, func(t *testing.T) {

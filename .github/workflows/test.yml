@@ -1,5 +1,8 @@
 name: Test
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -7,6 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -14,5 +18,6 @@ jobs:
           go-version-file: go.mod
       - run: sudo apt-get update && sudo apt-get install -y redis-server
       - run: redis-server --version
+      - run: go mod tidy -diff
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: go test -race -count=1 ./...

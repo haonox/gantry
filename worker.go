@@ -30,6 +30,7 @@ type Handler[T any] func(context.Context, Job[T]) error
 // WorkerOptions configures one call to Run. Zero values select defaults.
 type WorkerOptions struct {
 	Concurrency     int           // Maximum active handlers, default 1.
+	ClaimBatchSize  int           // Maximum jobs per Redis claim, 1..32. Default 4, capped by free slots.
 	LeaseDuration   time.Duration // Renewed every third of the lease, default 30 seconds.
 	MaxPollInterval time.Duration // Maximum idle wait, default 500 ms.
 	DrainTimeout    time.Duration // Grace before canceling handlers. Default 20 seconds.
@@ -42,6 +43,12 @@ type WorkerOptions struct {
 func (o *WorkerOptions) defaults() error {
 	if o.Concurrency == 0 {
 		o.Concurrency = 1
+	}
+	if o.ClaimBatchSize == 0 {
+		o.ClaimBatchSize = 4
+	}
+	if o.ClaimBatchSize < 1 || o.ClaimBatchSize > protocol.MaxClaimBatch {
+		return errors.New("gantry: claim batch size must be between 1 and 32")
 	}
 	if o.LeaseDuration == 0 {
 		o.LeaseDuration = 30 * time.Second
@@ -137,7 +144,7 @@ func NewWorker(dest Destination, opts WorkerOptions, regs ...Registration) (*Wor
 		Runtime:      &worker.Runtime{},
 		DrainTimeout: opts.DrainTimeout, ShutdownTimeout: opts.ShutdownTimeout,
 		DeadRetention: protocol.DeadRetention{MaxAge: opts.DeadRetention, MaxJobs: opts.MaxDeadJobs},
-		Concurrency:   opts.Concurrency, Lease: opts.LeaseDuration, MaxPollInterval: opts.MaxPollInterval,
+		Concurrency:   opts.Concurrency, ClaimBatchSize: opts.ClaimBatchSize, Lease: opts.LeaseDuration, MaxPollInterval: opts.MaxPollInterval,
 		Logger: opts.Logger.With("queue", q.name),
 	}}, nil
 }

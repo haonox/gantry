@@ -1,18 +1,26 @@
--- Shared KEYS[1..33] in the order declared by New. Hashes 5..25 use job IDs.
-local ready, delayed, leases, dead, bodies, limits, generations, attempts,
-      deliveries, recoveries, owners, phases, reasons, deferrals,
-      tasks, timeouts, created, first_defer, previous_errors, scopes, fingerprints, windows,
-      previous_attempts, previous_recoveries, previous_failures, bindings, digests, expirations,
+-- Shared KEYS[1..26] in the order declared by New. Hashes 5..17 use job IDs.
+local ready, delayed, leases, dead, bodies, owners, phases, reasons,
+      first_defer, previous_errors, scopes, fingerprints, windows,
+      previous_attempts, previous_recoveries, previous_failures, generations, metadata,
+      bindings, digests, expirations,
       ready_since, scheduled_index, retry_index, leased_index, running_index = unpack(KEYS)
 
--- Check physical types before a multi-key transition. Redis does not roll
--- back earlier commands when a script encounters WRONGTYPE.
+-- Each metadata field starts with one fixed byte followed by the full job ID.
+-- Keep counters individually incrementable and nanosecond timeouts as strings.
+local attributes, limits = 'p', 'l'
+local attempts, deliveries, recoveries, deferrals = 'a', 'd', 'r', 'f'
+
+-- Typed cardinality reads accept absent keys and raise WRONGTYPE otherwise.
+-- Validate the entire schema before any mutation (including cleanup). Integer
+-- replies avoid constructing and decoding a Lua status table per TYPE call.
 local function validate_keys()
-    for i = 1, 33 do
-        local expected = i == 1 and 'list' or ((i <= 4 or i == 28) and 'zset' or 'hash')
-        local actual = redis.call('TYPE', KEYS[i]).ok
-        assert(actual == 'none' or actual == expected, 'unexpected queue key type')
-    end
+    redis.call('LLEN', ready)
+    redis.call('ZCARD', delayed)
+    redis.call('ZCARD', leases)
+    redis.call('ZCARD', dead)
+    for i = 5, 20 do redis.call('HLEN', KEYS[i]) end
+    redis.call('ZCARD', expirations)
+    for i = 22, 26 do redis.call('HLEN', KEYS[i]) end
 end
 
 local function now_ms()
@@ -24,6 +32,16 @@ local function number(key, id)
     local n = tonumber(redis.call('HGET', key, id))
     assert(n and n >= 0 and n == math.floor(n), 'invalid counter')
     return n
+end
+
+-- Only the first two separators are structural. Never convert timeout
+-- nanoseconds to a Lua number: int64 values may exceed double precision.
+local function decode_attributes(raw)
+    assert(raw, 'missing job attributes')
+    local created, timeout, task = string.match(raw, '^([1-9]%d*):([1-9]%d*):(.+)$')
+    assert(task and #created <= 15 and (#timeout < 19 or
+           (#timeout == 19 and timeout <= '9223372036854775807')), 'invalid job attributes')
+    return task, timeout, created
 end
 
 local function owns(id, gen, token, now)
@@ -56,7 +74,9 @@ end
 
 local function forget(id)
     transition(id, nil)
-    for i = 5, 25 do redis.call('HDEL', KEYS[i], id) end
+    redis.call('HDEL', metadata, attributes..id, limits..id,
+               attempts..id, deliveries..id, recoveries..id, deferrals..id)
+    for i = 5, 17 do redis.call('HDEL', KEYS[i], id) end
 end
 
 local function push_ready(id, now)

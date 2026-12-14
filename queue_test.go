@@ -347,7 +347,7 @@ func TestLostLeaseCancelsHandler(t *testing.T) {
 	opts := worker.Options{Lease: lease, Logger: quiet}
 	err = worker.Execute(ctx, q.store, d, opts, task.Handle(func(handlerCtx context.Context, j Job[int]) error {
 		// Force a takeover while the first handler is running.
-		keys, err := c.Keys(ctx, "gantry:v3:*:leases").Result()
+		keys, err := c.Keys(ctx, "gantry:v4:*:leases").Result()
 		if err != nil || len(keys) != 1 {
 			t.Fatal(keys, err)
 		}

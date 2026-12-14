@@ -120,9 +120,18 @@ func TestBoundedShutdownFencesLateHandler(t *testing.T) {
 	}
 }
 
-func TestWorkerTimeoutOptions(t *testing.T) {
+func TestClaimBatchOptions(t *testing.T) {
+	for _, tc := range []struct{ size, want int }{{0, 4}, {1, 1}, {32, 32}} {
+		opts := WorkerOptions{ClaimBatchSize: tc.size}
+		if err := opts.defaults(); err != nil || opts.ClaimBatchSize != tc.want {
+			t.Fatal(opts, err)
+		}
+	}
+}
+
+func TestInvalidWorkerOptions(t *testing.T) {
 	for _, o := range []WorkerOptions{
-		{DrainTimeout: -1}, {ShutdownTimeout: -1}, {DrainTimeout: time.Second, ShutdownTimeout: time.Second}, {DeadRetention: -1},
+		{ClaimBatchSize: -1}, {ClaimBatchSize: 33}, {DrainTimeout: -1}, {ShutdownTimeout: -1}, {DrainTimeout: time.Second, ShutdownTimeout: time.Second}, {DeadRetention: -1},
 	} {
 		if err := o.defaults(); err == nil {
 			t.Fatal(o)

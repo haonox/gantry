@@ -13,7 +13,7 @@ local delayed_n = redis.call('ZCARD', delayed)
 local active = redis.call('ZCARD', leases)
 assert(ready_n == redis.call('HLEN', ready_since) and
        scheduled + retrying == delayed_n and leased + running == active,
-       'incomplete queue indexes: drain older v3 jobs or check queue integrity')
+       'incomplete queue indexes: drain older jobs or check queue integrity')
 assert(active == redis.call('HLEN', owners) and
        ready_n + delayed_n + active + dead_n == redis.call('HLEN', phases) and
        redis.call('HLEN', phases) == redis.call('HLEN', bodies), 'inconsistent queue counts')

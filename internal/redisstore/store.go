@@ -1,9 +1,8 @@
-// Package redisstore implements Gantry's single-queue Redis v3 protocol.
+// Package redisstore implements Gantry's single-queue Redis v4 protocol.
 package redisstore
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -55,12 +54,12 @@ type Store struct {
 
 func New(client redis.Scripter, namespace, queue string) *Store {
 	encode := base64.RawURLEncoding.EncodeToString
-	prefix := "gantry:v3:{" + encode([]byte(namespace)) + ":" + encode([]byte(queue)) + "}:"
+	prefix := "gantry:v4:{" + encode([]byte(namespace)) + ":" + encode([]byte(queue)) + "}:"
 	keys := []string{
-		"ready", "delayed", "leases", "dead", "bodies", "limits", "generations",
-		"attempts", "deliveries", "recoveries", "owners", "phases", "reasons", "deferrals",
-		"tasks", "timeouts", "created", "firstDefer", "previousErrors", "scopes", "fingerprints", "windows",
-		"previousAttempts", "previousRecoveries", "previousFailures", "bindings", "digests", "expirations",
+		"ready", "delayed", "leases", "dead", "bodies", "owners", "phases", "reasons",
+		"firstDefer", "previousErrors", "scopes", "fingerprints", "windows",
+		"previousAttempts", "previousRecoveries", "previousFailures", "generations", "metadata",
+		"bindings", "digests", "expirations",
 		"readySince", "scheduledIndex", "retryIndex", "leasedIndex", "runningIndex",
 	}
 	for i := range keys {
@@ -103,72 +102,6 @@ func writeError(op string, err error) error {
 		return fmt.Errorf("%w: %s: %w", protocol.ErrProtocol, op, err)
 	}
 	return fmt.Errorf("%w: %w: %s: %w", protocol.ErrUnknown, protocol.ErrUnavailable, op, err)
-}
-
-func (s *Store) Claim(ctx context.Context, lease time.Duration) (*protocol.Delivery, error) {
-	result, err := s.Poll(ctx, lease, protocol.DeadRetention{})
-	return result.Delivery, err
-}
-
-func (s *Store) Poll(ctx context.Context, lease time.Duration, retention protocol.DeadRetention) (protocol.Poll, error) {
-	var result protocol.Poll
-	if lease <= 0 || retention.MaxAge < 0 || retention.MaxJobs < 0 || retention.MaxJobs > 1<<31-1 {
-		return result, invalid("claim lease")
-	}
-	token := rand.Text()
-	keys := s.extra(fmt.Sprintf("claim:%x", sha256.Sum256([]byte(token))))
-	sent := time.Now()
-	cmd := claimScript.Run(ctx, s.client, keys, token, millis(lease), recoveryLimit, millis(retention.MaxAge), retention.MaxJobs)
-	row, err := cmd.StringSlice()
-	if err != nil {
-		return result, commandError("claim", cmd)
-	}
-	if len(row) != 11 && len(row) != 4 {
-		return result, invalid("poll reply")
-	}
-	count, err := strconv.ParseInt(row[len(row)-1], 10, 64)
-	if err != nil || count < 0 {
-		return result, invalid("dead count")
-	}
-	result.DeadCount = count
-	removed, err := strconv.Atoi(row[len(row)-2])
-	if err != nil || removed < 0 || removed > 32 || int64(removed) > count || (retention == (protocol.DeadRetention{}) && removed > 0) {
-		return result, invalid("removed count")
-	}
-	result.Removed = removed
-	if len(row) == 4 {
-		ms, err := strconv.ParseInt(row[1], 10, 64)
-		if row[0] != "idle" || err != nil || ms < -1 || ms > int64((1<<63-1)/time.Millisecond) {
-			return result, invalid("idle hint")
-		}
-		result.Wait = time.Duration(ms) * time.Millisecond
-		if ms > 0 {
-			result.Wait = max(0, result.Wait-time.Since(sent))
-		}
-		return result, nil
-	}
-	if row[0] == "" || row[5] == "" {
-		return result, invalid("claim reply")
-	}
-	gen, e1 := strconv.ParseInt(row[2], 10, 64)
-	deliveries, e2 := strconv.ParseInt(row[3], 10, 64)
-	recoveries, e3 := strconv.Atoi(row[4])
-	timeout, e4 := strconv.ParseInt(row[6], 10, 64)
-	max, e5 := strconv.Atoi(row[7])
-	created, e6 := strconv.ParseInt(row[8], 10, 64)
-	if e4 != nil || e5 != nil || e6 != nil || timeout <= 0 || max < 1 || max > 1<<31-1 || created <= 0 {
-		return result, invalid("claim metadata")
-	}
-	if e1 != nil || e2 != nil || e3 != nil || gen < 1 || deliveries < 1 || recoveries < 0 {
-		return result, invalid("claim counters")
-	}
-	result.Delivery = &protocol.Delivery{
-		Credential: protocol.Credential{ID: row[0], Generation: gen, Token: token},
-		Task:       row[5], Queue: s.queue, Timeout: time.Duration(timeout), MaxAttempts: max, CreatedAt: time.UnixMilli(created),
-		Payload: []byte(row[1]), Deliveries: deliveries, Recoveries: recoveries,
-		SafeUntil: protocol.SafeDeadline(sent, lease),
-	}
-	return result, nil
 }
 
 func (s *Store) Start(ctx context.Context, c protocol.Credential) (int, error) {
@@ -236,8 +169,15 @@ func (s *Store) Lookup(ctx context.Context, c protocol.Credential, out protocol.
 	return s.submit(ctx, c, out, true)
 }
 
-func (s *Store) receiptKey(c protocol.Credential) string {
-	return fmt.Sprintf("receipt:%x", sha256.Sum256([]byte(fmt.Sprintf("%q/%d/%q", c.ID, c.Generation, c.Token))))
+// Preserve the v4 identity, including the original quoting and generation.
+// Both names are declared up front for Redis Cluster. Only the new key is written.
+func (s *Store) receiptKeys(c protocol.Credential) []string {
+	id := sha256.Sum256([]byte(fmt.Sprintf("%q/%d/%q", c.ID, c.Generation, c.Token)))
+	keys := make([]string, len(s.keys)+2)
+	copy(keys, s.keys)
+	keys[len(s.keys)] = s.prefix + fmt.Sprintf("receipt:%x", id)
+	keys[len(s.keys)+1] = s.prefix + "receipt:b:" + string(id[:])
+	return keys
 }
 
 func (s *Store) submit(ctx context.Context, c protocol.Credential, out protocol.Settlement, lookup bool) (protocol.Receipt, error) {
@@ -258,7 +198,7 @@ func (s *Store) submit(ctx context.Context, c protocol.Credential, out protocol.
 		return r, invalid("oversize error")
 	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s", out.Action, out.Delay, out.Reason)))
-	cmd := settleScript.Run(ctx, s.client, s.extra(s.receiptKey(c)), c.ID, c.Generation, c.Token,
+	cmd := settleScript.Run(ctx, s.client, s.receiptKeys(c), c.ID, c.Generation, c.Token,
 		string(out.Action), millis(out.Delay), out.Reason, digest[:], receiptTTL.Milliseconds(), lookup)
 	row, err := cmd.StringSlice()
 	if err != nil {

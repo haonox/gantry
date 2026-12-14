@@ -102,7 +102,8 @@ func TestSettlementReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkState(t, c, s, tc.state, "")
-				key := s.prefix + s.receiptKey(d.Credential)
+				keys := s.receiptKeys(d.Credential)
+				key := keys[len(keys)-1]
 				if ttl := c.PTTL(ctx, key).Val(); ttl <= 0 || ttl > receiptTTL {
 					t.Fatal(ttl)
 				}
@@ -198,8 +199,12 @@ func TestSameClaimRequest(t *testing.T) {
 	}
 	keys := s.extra("claim:fixed")
 	for range 2 {
-		row, err := claimScript.Run(ctx, c, keys, "token", 60000, recoveryLimit).StringSlice()
-		if err != nil || len(row) != 11 || row[0] != "j" || row[3] != "1" {
+		raw, err := claimScript.Run(ctx, c, keys, 60000, recoveryLimit, 0, 0, "token").Slice()
+		if err != nil || len(raw) != 5 {
+			t.Fatal(raw, err)
+		}
+		row, ok := raw[4].([]any)
+		if !ok || len(row) != 10 || row[0] != "j" || row[3] != "1" {
 			t.Fatal(row, err)
 		}
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 type Store interface {
-	Poll(context.Context, time.Duration, protocol.DeadRetention) (protocol.Poll, error)
+	Poll(context.Context, time.Duration, protocol.DeadRetention, int) (protocol.Poll, error)
 	Start(context.Context, protocol.Credential) (int, error)
 	RenewBatch(context.Context, []protocol.Credential, time.Duration) ([]bool, error)
 	Settle(context.Context, protocol.Credential, protocol.Settlement) (protocol.Receipt, error)
@@ -24,7 +24,7 @@ type Store interface {
 }
 
 type Options struct {
-	Concurrency                   int
+	Concurrency, ClaimBatchSize   int
 	Lease, MaxPollInterval        time.Duration
 	DrainTimeout, ShutdownTimeout time.Duration
 	DeadRetention                 protocol.DeadRetention
@@ -134,7 +134,15 @@ func (s *session) dispatch(prepare Prepare) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	slots := make(chan struct{}, s.opts.Concurrency)
-	release := func() { s.stats.reserved.Add(-1); <-slots }
+	release := func(n int) {
+		if n == 0 {
+			return
+		}
+		s.stats.reserved.Add(-int64(n))
+		for range n {
+			<-slots
+		}
+	}
 	initial := min(10*time.Millisecond, s.opts.MaxPollInterval)
 	idle := initial
 	backoff := 10 * time.Millisecond
@@ -144,27 +152,34 @@ func (s *session) dispatch(prepare Prepare) {
 		case <-s.intake.Done():
 			return
 		case slots <- struct{}{}:
-			s.stats.reserved.Add(1)
 		}
+		// Only the dispatcher reserves slots. Other goroutines can only
+		// return capacity. Never wait for extra work to fill a batch.
+		reserved := 1
+		for reserved < s.opts.ClaimBatchSize && len(slots) < cap(slots) {
+			slots <- struct{}{}
+			reserved++
+		}
+		s.stats.reserved.Add(int64(reserved))
 		if s.intake.Err() != nil {
-			release()
+			release(reserved)
 			return
 		}
 		if s.recovering.Load() > 0 {
-			release()
+			release(reserved)
 			wait(s.intake, initial)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(s.intake, min(s.opts.Lease, 5*time.Second))
-		poll, err := s.store.Poll(ctx, s.opts.Lease, s.opts.DeadRetention)
+		poll, err := s.store.Poll(ctx, s.opts.Lease, s.opts.DeadRetention, reserved)
 		cancel()
 		if err != nil {
 			if s.intake.Err() != nil {
-				release()
+				release(reserved)
 				return
 			}
 			if !temporary(err) {
-				release()
+				release(reserved)
 				s.fail(fmt.Errorf("claim: %w", err))
 				return
 			}
@@ -172,12 +187,12 @@ func (s *session) dispatch(prepare Prepare) {
 			if backoff == 10*time.Millisecond {
 				s.warn("claim interrupted")
 			}
-			// The request may have taken a job. Keep its capacity reserved
+			// The request may have taken the whole batch. Keep its capacity reserved
 			// through a full lease, even if the connection returns early.
 			if errors.Is(err, protocol.ErrUnknown) || errors.Is(err, context.DeadlineExceeded) {
-				wg.Go(func() { wait(s.intake, s.opts.Lease); release() })
+				wg.Go(func() { wait(s.intake, s.opts.Lease); release(reserved) })
 			} else {
-				release()
+				release(reserved)
 			}
 			wait(s.intake, jitter(backoff))
 			backoff = min(time.Second, backoff*2)
@@ -192,10 +207,15 @@ func (s *session) dispatch(prepare Prepare) {
 			}
 			nearLimit = high
 		}
-		d := poll.Delivery
-		if d == nil {
+		n := len(poll.Deliveries)
+		if n > reserved {
+			release(reserved)
+			s.fail(fmt.Errorf("%w: oversized delivery batch", protocol.ErrProtocol))
+			return
+		}
+		release(reserved - n)
+		if n == 0 {
 			s.stats.empty.Add(1)
-			release()
 			pause := jitter(idle)
 			if poll.Wait >= 0 {
 				pause = min(pause, poll.Wait)
@@ -205,29 +225,31 @@ func (s *session) dispatch(prepare Prepare) {
 			continue
 		}
 		idle = initial
-		s.stats.claims.Add(1)
-		s.stats.inflight.Add(1)
-		leaseCtx, cancelLease := context.WithCancelCause(s.live)
-		g := s.leases.track(d, cancelLease)
-		wg.Go(func() {
-			defer func() { s.stats.inflight.Add(-1); release() }()
-			defer cancelLease(nil)
-			err := s.handle(leaseCtx, d, g, prepare)
-			if err == nil {
-				return
-			}
-			if errors.Is(err, protocol.ErrLeaseLost) {
-				s.stats.losses.Add(1)
-			}
-			if errors.Is(err, protocol.ErrUnknown) {
-				s.stats.unknown.Add(1)
-			}
-			s.warn("delivery ended without confirmation", "task", d.Task, "id", d.ID, "generation", d.Generation)
-			if errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrConflict) ||
-				(errors.Is(err, protocol.ErrUnknown) && !errors.Is(err, protocol.ErrUnavailable)) {
-				s.fail(fmt.Errorf("delivery %s: %w", d.ID, err))
-			}
-		})
+		s.stats.claims.Add(uint64(n))
+		s.stats.inflight.Add(int64(n))
+		for _, d := range poll.Deliveries {
+			leaseCtx, cancelLease := context.WithCancelCause(s.live)
+			g := s.leases.track(d, cancelLease)
+			wg.Go(func() {
+				defer func() { s.stats.inflight.Add(-1); release(1) }()
+				defer cancelLease(nil)
+				err := s.handle(leaseCtx, d, g, prepare)
+				if err == nil {
+					return
+				}
+				if errors.Is(err, protocol.ErrLeaseLost) {
+					s.stats.losses.Add(1)
+				}
+				if errors.Is(err, protocol.ErrUnknown) {
+					s.stats.unknown.Add(1)
+				}
+				s.warn("delivery ended without confirmation", "task", d.Task, "id", d.ID, "generation", d.Generation)
+				if errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrConflict) ||
+					(errors.Is(err, protocol.ErrUnknown) && !errors.Is(err, protocol.ErrUnavailable)) {
+					s.fail(fmt.Errorf("delivery %s: %w", d.ID, err))
+				}
+			})
+		}
 	}
 }
 

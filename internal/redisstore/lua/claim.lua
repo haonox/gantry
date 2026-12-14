@@ -1,25 +1,57 @@
--- KEYS[#KEYS]: short-lived claim request marker. ARGV: token, lease ms, recovery cap, optional dead retention ms and count target.
--- Return {idle, wait ms, removed, prior dead count} or a delivery and both counts.
--- Maintenance is bounded to 32 items per index. No scan outside this script.
-local token, ttl, cap = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
-local retention = tonumber(ARGV[4] or '0')
-local max_dead = tonumber(ARGV[5] or '0')
-assert(max_dead >= 0 and retention >= 0, 'invalid retention')
+-- KEYS[#KEYS]: one request marker, distinct from legacy single-ID markers.
+-- ARGV: lease ms, recovery cap, retention ms, dead count target, 1..32 tokens.
+-- Reply: {idle, wait ms, removed, prior dead count} or
+-- {claimed, count, removed, prior dead count, {delivery fields..., slot}...}.
+-- Maintenance runs once per call, with its own bound of 32 per index.
+local ttl, cap = tonumber(ARGV[1]), tonumber(ARGV[2])
+local retention, max_dead = tonumber(ARGV[3]), tonumber(ARGV[4])
+local limit = #ARGV - 4
+assert(ttl > 0 and cap > 0 and max_dead >= 0 and retention >= 0 and limit >= 1 and limit <= 32,
+       'invalid claim arguments')
+local tokens = {}
+for i = 1, limit do
+    local token = ARGV[4+i]
+    assert(token ~= '' and not tokens[token], 'invalid claim token')
+    tokens[token] = true
+end
 local now = now_ms()
 local removed = 0
 local dead_count = redis.call('ZCARD', dead)
-local function result(id)
-    return {id, redis.call('HGET', bodies, id), redis.call('HGET', generations, id),
-            redis.call('HGET', deliveries, id), redis.call('HGET', recoveries, id),
-            redis.call('HGET', tasks, id), redis.call('HGET', timeouts, id),
-            redis.call('HGET', limits, id), redis.call('HGET', created, id), tostring(removed), tostring(dead_count)}
+-- Validate the same snapshot that we return. HINCRBY requires canonical
+-- decimal integers. Check delivery overflow before removing the ready head.
+local function counter(value)
+    return value and (value == '0' or string.match(value, '^[1-9]%d*$')) and
+           (#value < 19 or (#value == 19 and value <= '9223372036854775807'))
 end
--- A transport replay of this exact request must never consume a second job.
+
+local function delivery(id, slot)
+    local gen = redis.call('HGET', generations, id)
+    local raw, limit, attempt, count, recovered, deferred = unpack(redis.call('HMGET', metadata,
+        attributes..id, limits..id, attempts..id, deliveries..id, recoveries..id, deferrals..id))
+    local task, timeout, created = decode_attributes(raw)
+    local body = redis.call('HGET', bodies, id)
+    assert(body and counter(gen) and gen ~= '0' and counter(limit) and tonumber(limit) <= 2147483647
+           and counter(attempt) and tonumber(attempt) < tonumber(limit) and counter(count)
+           and counter(recovered) and counter(deferred), 'invalid delivery metadata')
+    return {id, body, gen, count, recovered, task, timeout, limit, created, tostring(slot)}
+end
+
+-- Preserve the original token position even after another member is started,
+-- released or reclaimed. Never fill gaps with new jobs or repeat maintenance.
 local previous = redis.call('GET', KEYS[#KEYS])
 if previous then
-    local gen = redis.call('HGET', generations, previous)
-    if gen and owns(previous, gen, token, now) == 'leased' then return result(previous) end
-    return {'idle', '-1', '0', tostring(dead_count)}
+    local ids = cmsgpack.unpack(previous)
+    assert(#ids > 0 and #ids <= limit, 'invalid claim marker')
+    local reply = {'claimed', '0', '0', tostring(dead_count)}
+    for i, id in ipairs(ids) do
+        local gen = redis.call('HGET', generations, id)
+        if gen and owns(id, gen, ARGV[4+i], now) == 'leased' then
+            reply[#reply+1] = delivery(id, i)
+        end
+    end
+    if #reply == 4 then return {'idle', '-1', '0', tostring(dead_count)} end
+    reply[2] = tostring(#reply - 4)
+    return reply
 end
 
 validate_keys()
@@ -43,8 +75,8 @@ for _, id in ipairs(redis.call('ZRANGEBYSCORE', leases, '-inf', now, 'LIMIT', 0,
     assert(phase == 'leased' or phase == 'running', 'invalid expired phase')
     assert(redis.call('HEXISTS', bodies, id) == 1 and redis.call('HEXISTS', owners, id) == 1,
         'invalid expired delivery')
-    local exhausted = number(attempts, id) >= number(limits, id)
-    local count = number(recoveries, id) + 1
+    local exhausted = number(metadata, attempts..id) >= number(metadata, limits..id)
+    local count = number(metadata, recoveries..id) + 1
     if exhausted then
         archive(id, now, 'lease expired')
     elseif count >= cap then
@@ -55,7 +87,7 @@ for _, id in ipairs(redis.call('ZRANGEBYSCORE', leases, '-inf', now, 'LIMIT', 0,
     else
         push_ready(id, now)
     end
-    redis.call('HSET', recoveries, id, count)
+    redis.call('HSET', metadata, recoveries..id, count)
     unclaim(id)
 end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', delayed, '-inf', now, 'LIMIT', 0, 32)) do
@@ -67,8 +99,8 @@ for _, id in ipairs(redis.call('ZRANGEBYSCORE', delayed, '-inf', now, 'LIMIT', 0
 end
 
 -- Validate before popping so a broken head entry is visible to operators.
-local id = redis.call('LINDEX', ready, 0)
-if not id then
+local candidates = redis.call('LRANGE', ready, 0, limit - 1)
+if #candidates == 0 then
     local wait = -1
     local function consider(key, offset)
         local row = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
@@ -83,14 +115,30 @@ if not id then
     if purge > removed then wait = 0 end
     return {'idle', tostring(wait), tostring(removed), tostring(dead_count)}
 end
-assert(redis.call('HGET', phases, id) == 'ready' and redis.call('HEXISTS', bodies, id) == 1
-    and redis.call('HEXISTS', tasks, id) == 1 and number(timeouts, id) > 0 and number(created, id) > 0
-    and number(generations, id) > 0 and number(attempts, id) < number(limits, id)
-    and number(deliveries, id) >= 0 and number(recoveries, id) >= 0, 'invalid ready job')
-redis.call('LPOP', ready)
-redis.call('ZADD', leases, now + ttl, id)
-redis.call('HSET', owners, id, token)
-transition(id, 'leased')
-redis.call('HINCRBY', deliveries, id, 1)
-redis.call('SET', KEYS[#KEYS], id, 'PX', math.max(60000, ttl))
-return result(id)
+
+-- Validate the entire selected prefix before mutating any of its grants.
+-- A single large head must still make progress. Never skip a large sibling.
+local reply = {'claimed', '0', tostring(removed), tostring(dead_count)}
+local ids, seen, bytes = {}, {}, 0
+for i, id in ipairs(candidates) do
+    if i > 1 and bytes + redis.call('HSTRLEN', bodies, id) > 1048576 then break end
+    assert(id ~= '' and not seen[id] and redis.call('HGET', phases, id) == 'ready', 'invalid ready member')
+    assert(not redis.call('HGET', owners, id) and not redis.call('ZSCORE', leases, id), 'already leased')
+    local row = delivery(id, i)
+    assert(row[4] ~= '9223372036854775807', 'delivery count exhausted')
+    bytes = bytes + #row[2]
+    seen[id], ids[i], reply[4+i] = true, id, row
+end
+local marker = cmsgpack.pack(ids)
+reply[2] = tostring(#ids)
+redis.call('LTRIM', ready, #ids, -1)
+for i, id in ipairs(ids) do
+    redis.call('ZADD', leases, now + ttl, id)
+    redis.call('HSET', owners, id, ARGV[4+i])
+    transition(id, 'leased')
+    redis.call('HINCRBY', metadata, deliveries..id, 1)
+    -- Preserve int64 precision across the Lua boundary.
+    reply[4+i][4] = redis.call('HGET', metadata, deliveries..id)
+end
+redis.call('SET', KEYS[#KEYS], marker, 'PX', math.max(60000, ttl))
+return reply

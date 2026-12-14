@@ -38,7 +38,7 @@ func expire(t *testing.T, c *redis.Client, s *Store) {
 	}
 }
 
-// T02: one and only one primary index, with matching phase and owner.
+// One and only one primary index, with matching phase and owner.
 func checkState(t *testing.T, c *redis.Client, s *Store, phase, token string) {
 	t.Helper()
 	ctx := t.Context()
@@ -151,7 +151,7 @@ func TestRecoveryBeforeAndAfterStart(t *testing.T) {
 func TestVersionAndNamespaceIsolation(t *testing.T) {
 	c := testutil.Redis(t)
 	ctx := t.Context()
-	for _, old := range []string{"gantry:v1:{test}:ready", "gantry:v2:{ZGVmYXVsdA:dGVzdA}:ready"} {
+	for _, old := range []string{"gantry:v1:{test}:ready", "gantry:v2:{ZGVmYXVsdA:dGVzdA}:ready", "gantry:v3:{ZGVmYXVsdA:dGVzdA}:ready"} {
 		if err := c.RPush(ctx, old, "j").Err(); err != nil {
 			t.Fatal(err)
 		}

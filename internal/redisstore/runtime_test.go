@@ -51,13 +51,13 @@ func TestPollHintsAndRetention(t *testing.T) {
 	s := New(c, "default", "jobs")
 	poll := func(retain time.Duration) protocol.Poll {
 		t.Helper()
-		p, err := s.Poll(ctx, time.Minute, protocol.DeadRetention{MaxAge: retain})
+		p, err := s.Poll(ctx, time.Minute, protocol.DeadRetention{MaxAge: retain}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}
-	if p := poll(0); p.Wait >= 0 || p.Delivery != nil {
+	if p := poll(0); p.Wait >= 0 || len(p.Deliveries) != 0 {
 		t.Fatal(p)
 	}
 	m := protocol.Message{ID: "later", Task: "test", Timeout: time.Minute, MaxAttempts: 1, Delay: time.Hour}
@@ -100,7 +100,7 @@ func TestPollHintsAndRetention(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	p := poll(time.Minute)
-	if p.Removed != 1 || p.Delivery == nil || p.Delivery.ID != rows[0].ID || p.Delivery.Generation != 2 {
+	if p.Removed != 1 || len(p.Deliveries) != 1 || p.Deliveries[0].ID != rows[0].ID || p.Deliveries[0].Generation != 2 {
 		t.Fatal(p)
 	}
 	m.ID = "another"
@@ -122,7 +122,7 @@ func (m malformedReply) EvalSha(context.Context, string, []string, ...any) *redi
 func TestMalformedRuntimeReply(t *testing.T) {
 	for _, reply := range []any{true, []any{"invalid"}, []any{int64(2)}, []any{"idle", "bogus", "0", "0"}, []any{nil}} {
 		s := New(malformedReply{value: reply}, "default", "test")
-		if _, err := s.Poll(t.Context(), time.Minute, protocol.DeadRetention{}); !errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrUnavailable) {
+		if _, err := s.Poll(t.Context(), time.Minute, protocol.DeadRetention{}, 1); !errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrUnavailable) {
 			t.Fatal(reply, err)
 		}
 		if _, err := s.RenewBatch(t.Context(), []protocol.Credential{{ID: "1"}}, time.Minute); !errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrUnavailable) {
@@ -151,11 +151,11 @@ func TestCombinedDeadLimits(t *testing.T) {
 		}
 	}
 	retention := protocol.DeadRetention{MaxAge: time.Hour, MaxJobs: 5}
-	first, err := s.Poll(ctx, time.Minute, retention)
+	first, err := s.Poll(ctx, time.Minute, retention, 1)
 	if err != nil || first.DeadCount != 40 || first.Removed != 32 || first.Wait != 0 {
 		t.Fatal(first, err)
 	}
-	second, err := s.Poll(ctx, time.Minute, retention)
+	second, err := s.Poll(ctx, time.Minute, retention, 1)
 	if err != nil || second.DeadCount != 8 || second.Removed != 3 || second.Wait <= 0 {
 		t.Fatal(second, err)
 	}

@@ -39,7 +39,7 @@ func TestWorkerResourceBounds(t *testing.T) {
 	var gate chan struct{}
 	var active, peak atomic.Int64
 	w, err := NewWorker(NewClient(pool).Queue(q.Name()), WorkerOptions{
-		Concurrency: slots, LeaseDuration: 600 * time.Millisecond, Logger: quiet,
+		Concurrency: slots, ClaimBatchSize: 32, LeaseDuration: 600 * time.Millisecond, Logger: quiet,
 		DrainTimeout: time.Second, ShutdownTimeout: 2 * time.Second,
 	}, task.Handle(func(ctx context.Context, j Job[string]) error {
 		n := active.Add(1)

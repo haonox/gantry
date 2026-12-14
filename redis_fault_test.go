@@ -52,7 +52,7 @@ func serveFaultJob(t *testing.T, pool *redis.Client, lease time.Duration, h Hand
 	return w, stop, done
 }
 
-// T10. Pause the real server through an attempted renewal, then observe a
+// Pause the real server through an attempted renewal, then observe a
 // confirmed renewal before allowing the original invocation to complete.
 func TestShortRedisInterruption(t *testing.T) {
 	n := testutil.NewNode(t, false)
@@ -233,7 +233,7 @@ func TestRedisReplicaPromotion(t *testing.T) {
 }
 
 // Read real bytes from Redis, then close the connection before go-redis can
-// decode the reply. The next connection must find the original ACK receipt.
+// decode the reply. The tests arm this at a known Claim or ACK boundary.
 type loseResponse struct {
 	net.Conn
 	armed *atomic.Bool
@@ -250,6 +250,80 @@ func (c *loseResponse) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func lossPool(t *testing.T, n *testutil.Node, armed *atomic.Bool, lost chan struct{}) *redis.Client {
+	t.Helper()
+	return faultPool(t, n, func(o *redis.Options) {
+		o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &loseResponse{Conn: conn, armed: armed, lost: lost}, nil
+		}
+	})
+}
+
+// Lose the actual socket reply after all four leases are in Redis.
+// A fifth job stays ready until the uncertain reservations expire.
+func TestRedisBatchClaimSocketLoss(t *testing.T) {
+	n := testutil.NewNode(t, false)
+	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	var armed atomic.Bool
+	lost := make(chan struct{})
+	pool := lossPool(t, n, &armed, lost)
+	client := NewClient(pool)
+	q := client.Queue("default")
+	const lease = time.Second
+	// Warm both the script cache and connection before arming the next read.
+	if _, err := q.store.Poll(ctx, lease, protocol.DeadRetention{}, 4); err != nil {
+		t.Fatal(err)
+	}
+	task := DefineWith[int]("test", TaskOptions{MaxAttempts: 1})
+	ids := make([]string, 5)
+	for i := range ids {
+		id, err := task.Enqueue(ctx, client, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = id
+	}
+	var seen [5]atomic.Int32
+	w, err := NewWorker(q, WorkerOptions{Concurrency: 4, ClaimBatchSize: 4, LeaseDuration: lease, Logger: quiet},
+		task.Handle(func(_ context.Context, j Job[int]) error {
+			if j.Payload < 0 || j.Payload >= len(ids) || j.ID != ids[j.Payload] || j.Attempt != 1 || seen[j.Payload].Add(1) != 1 {
+				t.Errorf("invalid delivery: %+v", j)
+			}
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx); close(done) }()
+	defer func() { stop(); <-done }()
+	select {
+	case <-lost:
+	case <-ctx.Done():
+		t.Fatal("no claim reply intercepted")
+	}
+	eventually(t, 500*time.Millisecond, "unknown reservation", func() bool { return w.Stats().StorageRetries > 0 })
+	st, err := NewClient(n.Client).Queue("default").Stats(ctx)
+	if err != nil || st.Ready != 1 || st.Leased != 4 || st.Running != 0 || w.Stats().Reserved != 4 || w.Stats().Claims != 0 {
+		t.Fatal(st, w.Stats(), err)
+	}
+	eventually(t, 5*time.Second, "expired batch recovered", func() bool { return w.Stats().Confirmed == 5 })
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if stats := w.Stats(); stats.Claims != 5 || stats.Reserved != 0 || stats.LeaseLosses != 0 || stats.Unconfirmed != 0 {
+		t.Fatal(stats)
+	}
+	expectEmpty(t, n.Client)
+}
+
 func TestRedisACKSocketLoss(t *testing.T) {
 	n := testutil.NewNode(t, false)
 	control := NewClient(n.Client)
@@ -264,15 +338,7 @@ func TestRedisACKSocketLoss(t *testing.T) {
 	ack(t, q.store, mustClaim(t, q.store, time.Minute))
 	var armed atomic.Bool
 	lost := make(chan struct{})
-	pool := faultPool(t, n, func(o *redis.Options) {
-		o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return &loseResponse{Conn: conn, armed: &armed, lost: lost}, nil
-		}
-	})
+	pool := lossPool(t, n, &armed, lost)
 	w, stop, done := serveFaultJob(t, pool, 3*time.Second, func(context.Context, Job[int]) error {
 		armed.Store(true)
 		return nil

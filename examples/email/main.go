@@ -84,7 +84,7 @@ func run(args []string) error {
 		}
 		return nil
 	case len(args) == 2 && args[0] == "worker" && (args[1] == "mail" || args[1] == "urgent"):
-		w, err := gantry.NewWorker(client.Queue(args[1]), gantry.WorkerOptions{Concurrency: 4},
+		w, err := gantry.NewWorker(client.Queue(args[1]), gantry.WorkerOptions{Concurrency: 4, ClaimBatchSize: 4},
 			welcome.Handle(func(_ context.Context, j gantry.Job[Welcome]) error {
 				log.Printf("job=%s queue=%s attempt=%d welcome %s", j.ID, j.Queue, j.Attempt, j.Payload.To)
 				return nil
