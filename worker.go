@@ -174,6 +174,7 @@ type WorkerStats struct {
 	EmptyPolls         uint64
 	Renewals           uint64
 	LeaseLosses        uint64
+	Canceled           uint64 // Leased deliveries confirmed canceled before Start.
 	StorageRetries     uint64
 	HandlerTimeouts    uint64
 	Unconfirmed        uint64

@@ -4,10 +4,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -66,6 +68,53 @@ func run(args []string) error {
 			IdempotencyKey: "receipt/" + order,
 			Delay:          time.Second,
 		})
+	case len(args) == 4 && args[0] == "cancel" && (args[1] == "mail" || args[1] == "urgent"):
+		generation, err := strconv.ParseInt(args[3], 10, 64)
+		if err != nil || generation < 1 {
+			return errors.New("expected a positive generation")
+		}
+		q := client.Queue(args[1])
+		query, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		ok, err := q.Cancel(query, args[2], generation)
+		switch {
+		case errors.Is(err, gantry.ErrConflict):
+			return fmt.Errorf("job is running, dead or in a different generation: %w", err)
+		case errors.Is(err, gantry.ErrOutcomeUnknown):
+			return fmt.Errorf("cancellation unconfirmed for job=%s generation=%d: %w", args[2], generation, err)
+		case err != nil:
+			return err
+		case !ok:
+			log.Print("no job or matching cancellation receipt, outcome unknown")
+		default:
+			log.Printf("cancellation confirmed for job=%s generation=%d", args[2], generation)
+		}
+		return nil
+	case len(args) == 3 && args[0] == "inspect" && (args[1] == "mail" || args[1] == "urgent"):
+		q := client.Queue(args[1])
+		query, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		info, found, err := q.Inspect(query, args[2])
+		if err != nil {
+			return fmt.Errorf("inspect job: %w", err)
+		}
+		if !found {
+			log.Printf("queue=%s no retained job with this ID, outcome unknown", q.Name())
+			return nil
+		}
+		log.Printf("job=%s queue=%s task=%s state=%s generation=%d attempts=%d/%d deliveries=%d recoveries=%d",
+			info.ID, info.Queue, info.Task, info.State, info.Generation, info.Attempts, info.MaxAttempts, info.Deliveries, info.Recoveries)
+		switch info.State {
+		case gantry.StateReady:
+			log.Printf("ready_since=%s", info.ReadySince)
+		case gantry.StateScheduled, gantry.StateRetrying:
+			log.Printf("due_at=%s", info.DueAt)
+		case gantry.StateLeased, gantry.StateRunning:
+			log.Printf("lease_expires_at=%s", info.LeaseExpiresAt)
+		case gantry.StateDead:
+			log.Printf("failed_at=%s", info.FailedAt)
+		}
+		return nil
 	case len(args) == 2 && args[0] == "stats" && (args[1] == "mail" || args[1] == "urgent"):
 		q := client.Queue(args[1])
 		query, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -99,11 +148,11 @@ func run(args []string) error {
 		}
 		err = w.Run(ctx)
 		stats := w.Stats()
-		log.Printf("claims=%d confirmed=%d receipt_hits=%d retries=%d lost_leases=%d in_flight=%d",
-			stats.Claims, stats.Confirmed, stats.ReceiptHits, stats.StorageRetries, stats.LeaseLosses, stats.InFlight)
+		log.Printf("claims=%d confirmed=%d receipt_hits=%d canceled=%d retries=%d lost_leases=%d in_flight=%d",
+			stats.Claims, stats.Confirmed, stats.ReceiptHits, stats.Canceled, stats.StorageRetries, stats.LeaseLosses, stats.InFlight)
 		return err
 	default:
-		return fmt.Errorf("usage: email worker <mail|urgent> | stats <mail|urgent> | welcome <recipient> | urgent <recipient> | receipt <order> <recipient>")
+		return fmt.Errorf("usage: email worker <mail|urgent> | stats <mail|urgent> | inspect <mail|urgent> <job-id> | cancel <mail|urgent> <job-id> <generation> | welcome <recipient> | urgent <recipient> | receipt <order> <recipient>")
 	}
 	if err != nil {
 		if id != "" {

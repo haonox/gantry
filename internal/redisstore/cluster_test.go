@@ -25,6 +25,9 @@ func TestClusterScriptSlots(t *testing.T) {
 	if _, err := s.Enqueue(ctx, m); err != nil {
 		t.Fatal(err)
 	}
+	if info, ok, err := s.Inspect(ctx, m.ID); err != nil || !ok || info.State != "ready" {
+		t.Fatal(info, ok, err)
+	}
 	a := take(t, s)
 	start(t, s, a, 1)
 	if err := s.Renew(ctx, a.Credential, time.Minute); err != nil {
@@ -60,5 +63,16 @@ func TestClusterScriptSlots(t *testing.T) {
 		if _, err := s.Settle(ctx, b.Credential, protocol.Settlement{Action: protocol.Ack}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	m.ID, m.IdempotencyKey = "third", "third"
+	if _, err := s.Enqueue(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	d := take(t, s)
+	if ok, err := s.Cancel(ctx, d.ID, 1); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.Revoked(ctx, d.Credential); err != nil || !ok {
+		t.Fatal(ok, err)
 	}
 }

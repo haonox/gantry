@@ -2,6 +2,7 @@ package gantry_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -51,5 +52,43 @@ func ExampleNewWorker() {
 	// Press Ctrl+C to stop intake and drain active jobs.
 	if err := w.Run(ctx); err != nil {
 		log.Print(err)
+	}
+}
+
+func ExampleQueue_Inspect() {
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379", MaxRetries: -1})
+	defer rdb.Close()
+	q := gantry.NewClient(rdb).Queue("mail")
+
+	info, found, err := q.Inspect(context.Background(), "job-id-from-enqueue")
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	if !found {
+		log.Print("no retained record, outcome unknown")
+		return
+	}
+	fmt.Println(info.Task, info.State, info.Attempts, info.MaxAttempts)
+}
+
+func ExampleQueue_Cancel() {
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379", MaxRetries: -1})
+	defer rdb.Close()
+	q := gantry.NewClient(rdb).Queue("mail")
+
+	// Pass the generation observed by Inspect. Omitting it targets generation 1.
+	ok, err := q.Cancel(context.Background(), "job-id-from-enqueue", 1)
+	switch {
+	case errors.Is(err, gantry.ErrConflict):
+		log.Print("job is running, dead or in a different generation")
+	case errors.Is(err, gantry.ErrOutcomeUnknown):
+		log.Print("reply lost, repeat only if this generation should still be canceled")
+	case err != nil:
+		log.Print(err)
+	case !ok:
+		log.Print("no job or matching cancellation receipt")
+	default:
+		log.Print("cancellation confirmed")
 	}
 }

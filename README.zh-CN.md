@@ -12,7 +12,7 @@ Gantry 是一个以 Redis 为存储的 Go 分布式任务队列库。用 Go 类�
 - **一次定义，多处使用。** 为 JSON 载荷指定稳定的任务名，统一设置超时和重试预算。
 - **按业务拆分队列。** 根据任务名路由，也可以为单次入队指定队列。哪个队列繁忙，就给它增加 Worker。
 - **中断后恢复。** Worker 自动续租。Redis 拒绝过期持有者提交的结果。提交响应丢失时，Worker 可以通过短期回执查证。
-- **用 Go 排查失败。** 查看队列积压与调度延迟，检查死信，修复问题后重放指定代次的任务。
+- **用 Go 管理任务。** 按 ID 查询任务，取消待执行的任务，或在修复问题后重放死信。
 
 Gantry 提供**至少一次投递**。例如，Worker 可能已经发出邮件，却在确认完成前崩溃。如果某项外部操作只能生效一次，请使用下游系统认可的稳定业务键。
 
@@ -23,7 +23,7 @@ Gantry 提供**至少一次投递**。例如，Worker 可能已经发出邮件�
 ```sh
 mkdir gantry-demo && cd gantry-demo
 go mod init example.com/gantry-demo
-go get github.com/haonox/gantry@v0.1.0
+go get github.com/haonox/gantry@v0.2.0
 ```
 
 将以下代码保存为 `main.go`。Worker 和生产端共用同一份 `welcome` 定义。
@@ -127,7 +127,7 @@ func schedule(ctx context.Context, rdb *redis.Client) error {
 
 消费时，将同一命名空间下的 `client.Queue("mail")` 传给 `NewWorker`。生产端传入 `client` 时，Gantry 先按完整任务名匹配路由，未匹配时使用默认队列。Worker 传入 `client` 时只消费默认队列。显式传入队列时直接使用该队列。默认命名空间和默认队列名均为 `default`。
 
-**重试入队请求。** 在同一命名空间、队列和任务名下，使用相同幂等键重复提交等价请求，会得到原来的任务 ID。Gantry 会比较 JSON 原始字节、超时、执行次数上限、相对延迟和去重窗口。任何一项不同都会返回 `ErrIdempotencyConflict`。任务活跃期间持续绑定幂等键，完成或转为死信后默认再保留 24 小时。
+**重试入队请求。** 在同一命名空间、队列和任务名下，使用相同幂等键重复提交等价请求，会得到原来的任务 ID。Gantry 会比较 JSON 原始字节、超时、执行次数上限、相对延迟和去重窗口。任何一项不同都会返回 `ErrIdempotencyConflict`。任务活跃期间持续绑定幂等键，完成、取消或转为死信后默认再保留 24 小时。
 
 如果 `errors.Is(err, gantry.ErrOutcomeUnknown)` 成立，返回的 ID 只能用于排查，无法证明入队成功。请用相同的幂等键、载荷、目标队列和选项重试。未设置幂等键时，再次调用可能创建新任务。生产端去重和处理函数的业务幂等需要分别保证。
 
@@ -151,6 +151,44 @@ flowchart LR
 - **重试。** 处理函数返回错误或发生 panic 时，Gantry 采用带抖动的指数退避。遇到永久错误，可以返回或包装 `gantry.ErrNoRetry`。延迟时间表示任务最早何时可以被领取，实际执行时间还取决于 Worker 的处理能力。
 - **租约。** Redis 拒绝过期持有者提交的结果。其他 Worker 可以在后续领取时回收任务。失租回收和到期任务提升都需要有空闲名额的 Worker。提交响应丢失时，Worker 可以在 60 秒回执窗口内查证结果，无需重新调用处理函数。证据不足时，提交结果仍为未知。
 - **停机。** 取消传给 `Run` 的上下文后，Worker 停止领取，等待执行中的任务完成并继续续租。排空期结束后，Worker 取消剩余处理函数的上下文。总期限到达时仍有未完成任务，`Run` 会返回 `ErrShutdownTimeout`。Go 无法强制终止处理函数，请主动响应上下文取消。
+
+## 按 ID 查询任务
+
+对实际接收任务的队列调用 `info, found, err := q.Inspect(ctx, id)`。先检查 `err`。如果 `found` 为 false，说明队列里没有该 ID 的记录。任务完成、取消、手动丢弃或死信自动清理后都会删除记录。**查不到记录既不能证明执行成功，也不能排除曾经入队。** 此时幂等键仍可能返回原来的 ID。
+
+`info.State` 表示当前状态。就绪任务看 `ReadySince`，延迟和重试任务看 `DueAt`，已领取和执行中的任务看 `LeaseExpiresAt`，死信看 `FailedAt`。可以与 Redis 生成快照的时间 `ObservedAt` 比较。查询不会提升到期任务或回收过期租约，也不会返回载荷、错误原文、幂等键或投递令牌。
+
+在仓库目录中，先停掉示例 Worker，再提交欢迎邮件。将 `JOB_ID` 替换为第一条命令打印的任务 ID。
+
+```sh
+go run ./examples/email welcome alice@example.com
+go run ./examples/email inspect mail JOB_ID
+```
+
+查询需要 `EVALSHA_RO` 和 `EVAL_RO` 权限。副本可能存在复制延迟，需要最新状态时请读取主库。
+
+## 执行前取消任务
+
+例如，订单付款后，可以在自动关单任务所在的队列调用 `ok, err := q.Cancel(ctx, id, generation)`。指定要取消的代次，省略时只针对第 1 代，防止旧请求误取消重放后的任务。可以直接取消，无需先调用 `Inspect`。
+
+就绪、延迟、等待重试和已领取但尚未授权执行的任务都可以取消。Redis 决定取消和执行授权谁先成功。取消成功后，该代次不会再获得新的执行授权。已经授权的处理函数不会被中断，之前执行的操作也不会被撤销。关单处理函数仍应检查订单是否已付款。
+
+| 返回结果 | 含义 |
+| --- | --- |
+| `true, nil` | 已确认取消。60 秒内重复调用可查到同一份回执，不延长有效期。 |
+| `false, nil` | 既没有任务记录，也没有匹配的取消回执，结果未知。 |
+| `ErrConflict` | 任务正在执行、已进入死信，或代次不匹配。 |
+| `ErrOutcomeUnknown` | Redis 可能已经执行取消。如果仍希望取消该代次后续的重试，可用同一 ID 和代次再次调用。 |
+
+用 `errors.Is` 判断错误。取消后，`Inspect` 查不到该任务，生产端幂等键开始计算配置的去重窗口。窗口内重复提交等价请求只会返回原 ID，不会重新排队。
+
+保持示例 Worker 停止，使用上例中的任务 ID。连续运行两次，观察取消回执的效果。
+
+```sh
+go run ./examples/email cancel mail JOB_ID 1
+```
+
+启用取消功能前，请先升级 Worker。`w.Stats().Canceled` 只统计当前 Worker 已通过回执确认撤销租约的投递。取消就绪任务时，`LREM` 从队首扫描到目标 ID。队列很长时，频繁取消会增加其他 Redis 操作的延迟。
 
 ## 队列运维
 

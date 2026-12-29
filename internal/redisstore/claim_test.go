@@ -91,7 +91,7 @@ func TestBatchPreflight(t *testing.T) {
 // must neither consume new work nor move tokens into a different slot.
 func TestBatchReplay(t *testing.T) {
 	ctx := t.Context()
-	c, s := batchFixture(t, 1, 1, 1)
+	c, s := batchFixture(t, 1, 1, 1, 1)
 	tokens := []any{"alpha", "beta", "gamma", "delta"}
 	keys := s.extra("claim:b:test")
 	replay := func(want ...string) []*protocol.Delivery {
@@ -113,7 +113,10 @@ func TestBatchReplay(t *testing.T) {
 		}
 		return p.Deliveries
 	}
-	batch := replay("0", "1", "2")
+	batch := replay("0", "1", "2", "3")
+	if ok, err := s.Cancel(ctx, "3", 1); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
 	if ttl := c.PTTL(ctx, keys[len(keys)-1]).Val(); ttl < 59*time.Second || ttl > time.Minute {
 		t.Fatal(ttl)
 	}

@@ -22,7 +22,33 @@ func Execute(parent context.Context, store Store, d *protocol.Delivery, opts Opt
 	return s.handle(ctx, d, s.leases.track(d, cancel), prepare)
 }
 
+var errRevoked = errors.New("gantry: lease revoked by cancellation")
+
 func (s *session) handle(ctx context.Context, d *protocol.Delivery, g *guard, prepare Prepare) error {
+	err := s.process(ctx, d, g, prepare)
+	// Cancellation can race renewal, Start, or a pre-Start settlement.
+	// Never infer it from a missing job or a lost lease alone.
+	if err != nil && (errors.Is(err, errRevoked) || s.confirmRevocation(d.Credential, err)) {
+		s.stats.canceled.Add(1)
+		return nil
+	}
+	return err
+}
+
+func (s *session) confirmRevocation(c protocol.Credential, err error) bool {
+	if s.live.Err() != nil || errors.Is(err, protocol.ErrProtocol) || errors.Is(err, protocol.ErrConflict) {
+		return false
+	}
+	if !errors.Is(err, protocol.ErrLeaseLost) && !errors.Is(err, protocol.ErrUnknown) {
+		return false
+	}
+	check, cancel := context.WithTimeout(s.live, time.Second)
+	defer cancel()
+	revoked, checkErr := s.store.Revoked(check, c)
+	return checkErr == nil && revoked
+}
+
+func (s *session) process(ctx context.Context, d *protocol.Delivery, g *guard, prepare Prepare) error {
 	defer g.stop()
 	if !time.Now().Before(d.SafeUntil) {
 		return protocol.ErrLeaseLost
@@ -150,8 +176,20 @@ func (s *session) settle(c protocol.Credential, out protocol.Settlement, until t
 	defer cancel()
 	receipt, err := retryRequest(ctx, s, func(req context.Context) (protocol.Receipt, error) {
 		s.stats.submitted.Add(1)
-		return s.store.Settle(req, c, out)
+		r, err := s.store.Settle(req, c, out)
+		// A canceled job has no body. Resolve a missing pre-Start result
+		// before retrying a release, deferral or invalid-payload archive.
+		if errors.Is(err, protocol.ErrUnknown) && (out.Action == protocol.Release ||
+			out.Action == protocol.Defer || out.Action == protocol.Archive) {
+			if revoked, checkErr := s.store.Revoked(req, c); checkErr == nil && revoked {
+				return r, errRevoked
+			}
+		}
+		return r, err
 	})
+	if errors.Is(err, errRevoked) {
+		return errRevoked
+	}
 	if err == nil {
 		s.stats.settled.Add(1)
 		if receipt.Duplicate {

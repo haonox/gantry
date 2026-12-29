@@ -16,6 +16,7 @@ type Runtime struct {
 	inflight, executing          atomic.Int64
 	claims, empty, renewals      atomic.Uint64
 	losses, retries, timeouts    atomic.Uint64
+	canceled                     atomic.Uint64
 	unknown, removed, dropped    atomic.Uint64
 }
 
@@ -34,6 +35,7 @@ type Snapshot struct {
 	EmptyPolls         uint64
 	Renewals           uint64
 	LeaseLosses        uint64
+	Canceled           uint64 // Leased deliveries confirmed canceled before Start.
 	StorageRetries     uint64
 	HandlerTimeouts    uint64
 	Unconfirmed        uint64
@@ -47,7 +49,7 @@ func (r *Runtime) Snapshot() Snapshot {
 		HandlerTime: time.Duration(r.handlerNanos.Load()), SettlementTime: time.Duration(r.settleNanos.Load()),
 		SubmissionAttempts: r.submitted.Load(), Confirmed: r.settled.Load(), ReceiptHits: r.receipts.Load(), InFlight: r.inflight.Load(), Executing: r.executing.Load(),
 		Claims: r.claims.Load(), EmptyPolls: r.empty.Load(), Renewals: r.renewals.Load(),
-		LeaseLosses: r.losses.Load(), StorageRetries: r.retries.Load(), HandlerTimeouts: r.timeouts.Load(),
+		LeaseLosses: r.losses.Load(), Canceled: r.canceled.Load(), StorageRetries: r.retries.Load(), HandlerTimeouts: r.timeouts.Load(),
 		Unconfirmed: r.unknown.Load(), DeadRemoved: r.removed.Load(), DroppedLogs: r.dropped.Load(),
 	}
 }

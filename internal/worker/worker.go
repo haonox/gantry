@@ -18,6 +18,7 @@ import (
 type Store interface {
 	Poll(context.Context, time.Duration, protocol.DeadRetention, int) (protocol.Poll, error)
 	Start(context.Context, protocol.Credential) (int, error)
+	Revoked(context.Context, protocol.Credential) (bool, error)
 	RenewBatch(context.Context, []protocol.Credential, time.Duration) ([]bool, error)
 	Settle(context.Context, protocol.Credential, protocol.Settlement) (protocol.Receipt, error)
 	Lookup(context.Context, protocol.Credential, protocol.Settlement) (protocol.Receipt, error)

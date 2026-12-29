@@ -150,3 +150,39 @@ func TestRunReturnsUnconfirmedStart(t *testing.T) {
 		t.Fatal(err, s.starts, s.settles)
 	}
 }
+
+func TestCancelDuringPrepare(t *testing.T) {
+	for _, path := range []string{"start", "defer", "archive", "release"} {
+		t.Run(path, func(t *testing.T) {
+			s, d, opts := setup(t)
+			opts.Runtime = &worker.Runtime{}
+			parent, stop := context.WithCancel(t.Context())
+			defer stop()
+			err := worker.Execute(parent, s, d, opts, func(*protocol.Delivery) (worker.Invoke, error) {
+				if ok, err := s.Cancel(t.Context(), d.ID, d.Generation); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				switch path {
+				case "release":
+					stop()
+				case "defer":
+					return nil, worker.ErrUnknownTask
+				case "archive":
+					return nil, errors.New("bad payload")
+				}
+				return func(context.Context, int) error {
+					t.Fatal("handler called after cancellation")
+					return nil
+				}, nil
+			})
+			stats := opts.Runtime.Snapshot()
+			if err != nil || stats.Canceled != 1 || stats.Confirmed != 0 || stats.StorageRetries != 0 ||
+				s.starts+s.settles != 1 || s.lookups != 0 {
+				t.Fatal(err, stats, s.starts, s.settles, s.lookups)
+			}
+			if other, err := s.Claim(t.Context(), time.Minute); err != nil || other != nil {
+				t.Fatal(other, err)
+			}
+		})
+	}
+}

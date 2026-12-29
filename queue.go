@@ -71,6 +71,29 @@ var ErrOutcomeUnknown = protocol.ErrUnknown
 // ErrConflict indicates a stale generation or an incompatible operation.
 var ErrConflict = protocol.ErrConflict
 
+// Cancel prevents further starts of a ready, scheduled, retrying or leased
+// job. It cannot interrupt a handler or undo an earlier attempt. The default
+// generation is 1. Running, dead or stale generations return ErrConflict.
+//
+// True confirms cancellation, including repeats within 60 seconds. False
+// with nil error means neither the job nor a matching receipt was found.
+// After ErrOutcomeUnknown, retry with the same ID and generation only if
+// canceling a subsequent retry of that generation is still desired.
+// Removing a ready job scans the FIFO list up to that job.
+func (q *Queue) Cancel(ctx context.Context, id string, expected ...int64) (bool, error) {
+	if _, err := q.destination(""); err != nil {
+		return false, err
+	}
+	if id == "" {
+		return false, errors.New("gantry: empty job ID")
+	}
+	gen, err := generation(expected)
+	if err != nil {
+		return false, err
+	}
+	return q.store.Cancel(ctx, id, gen)
+}
+
 // Replay starts a new generation with the same ID and a fresh attempt budget.
 // Replay returns ErrIdempotencyConflict if a different job owns the key.
 // Pass the generation observed in Dead. Omitting it targets generation 1 only.

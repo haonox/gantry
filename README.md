@@ -12,7 +12,7 @@ Gantry is a distributed task queue for Go backed by Redis. Define a task with a 
 - **One definition per task.** Give the JSON payload a stable name and set its timeout and retry budget once.
 - **Separate queues for separate workloads.** Route by task name or choose a queue for a single job. Run more workers on the queues that need them.
 - **Recovery after interruptions.** Workers renew leases, reject stale results, and check a short-lived receipt if a commit reply is lost.
-- **Inspect failures from Go.** Check queue lag, inspect dead jobs, and replay a specific generation after a fix.
+- **Manage jobs from Go.** Inspect a job by ID, cancel pending work, or replay a dead job after a fix.
 
 Gantry provides **at-least-once delivery**. A worker can crash after sending an email but before confirming completion. Use a stable business key for external effects that must happen only once.
 
@@ -23,7 +23,7 @@ Use Go 1.26+ and Redis 7+ with Lua scripting enabled. The example uses a local R
 ```sh
 mkdir gantry-demo && cd gantry-demo
 go mod init example.com/gantry-demo
-go get github.com/haonox/gantry@v0.1.0
+go get github.com/haonox/gantry@v0.2.0
 ```
 
 Save this as `main.go`. The worker and producer share the same `welcome` definition.
@@ -127,7 +127,7 @@ func schedule(ctx context.Context, rdb *redis.Client) error {
 
 Pass `client.Queue("mail")` from this namespace to `NewWorker`. A producer using `client` follows exact task-name routes, then the default queue. A worker using `client` consumes only the default queue. An explicit queue always selects that queue. The default namespace and queue are both `default`.
 
-**Retries of a producer request.** Within a namespace, queue, and task, the same key and equivalent request return the original ID. Gantry compares the JSON bytes, timeout, attempt budget, delay, and deduplication window. A change returns `ErrIdempotencyConflict`. The key stays bound while active and for 24 hours after completion or death by default.
+**Retries of a producer request.** Within a namespace, queue, and task, the same key and equivalent request return the original ID. Gantry compares the JSON bytes, timeout, attempt budget, delay, and deduplication window. A change returns `ErrIdempotencyConflict`. The key stays bound while active and for 24 hours after completion, cancellation, or transition to dead by default.
 
 If `errors.Is(err, gantry.ErrOutcomeUnknown)`, the returned ID is only a candidate. Retry with the same key, payload, destination, and options. Without a key, a new call can create another job. Producer deduplication and handler idempotency protect different operations.
 
@@ -151,6 +151,44 @@ flowchart LR
 - **Retries.** Errors and panics trigger exponential backoff with jitter. Return or wrap `gantry.ErrNoRetry` for a permanent failure. A delay is the earliest eligible time. Actual execution depends on worker capacity.
 - **Leases.** Redis rejects results from an expired owner. Another worker can recover the job on a subsequent claim. Recovery and promotion need a worker with free capacity. If a commit reply is lost, a 60-second receipt lets the worker check the result without rerunning the handler. Missing evidence leaves the outcome unknown.
 - **Shutdown.** Cancel the context passed to `Run` to stop intake. Workers renew leases while draining, then cancel remaining handlers. At the final deadline `Run` returns `ErrShutdownTimeout` if jobs are still active. Handlers must honor cancellation. Go cannot forcibly stop them.
+
+## Inspect a job by ID
+
+Call `info, found, err := q.Inspect(ctx, id)` on the queue that received the job. Check `err` first. If `found` is false, the queue has no retained record for that ID. Completion, cancellation, discard, and dead-job cleanup all remove records. **Absence cannot confirm success or rule out an earlier enqueue.** An idempotency key can still return the original ID.
+
+`info.State` identifies the current phase. Use `ReadySince` for ready jobs, `DueAt` for scheduled jobs and retries, `LeaseExpiresAt` for leased and running jobs, and `FailedAt` for dead jobs. Compare these times with `ObservedAt`, the Redis time of the snapshot. Inspection leaves overdue jobs and expired leases untouched. The response excludes payloads, failure text, and private keys or tokens.
+
+From a checkout, stop the example workers, enqueue a welcome email, then replace `JOB_ID` with the printed ID.
+
+```sh
+go run ./examples/email welcome alice@example.com
+go run ./examples/email inspect mail JOB_ID
+```
+
+Inspection uses `EVALSHA_RO` and `EVAL_RO`. Read from the primary for a current view. A replica can lag behind.
+
+## Cancel a job before execution
+
+When an order is paid, call `ok, err := q.Cancel(ctx, id, generation)` on the queue holding the delayed order-close job. Use the generation you intend to cancel. Omitting it targets generation 1, so an old request cannot cancel a replay. You can cancel directly without calling `Inspect` first.
+
+Redis decides whether cancellation or execution authorization wins. Ready, scheduled, retrying, and leased jobs can be canceled. Cancellation prevents future starts of that generation. It cannot interrupt an authorized handler or undo an earlier attempt. The order-close handler should still check the payment status.
+
+| Result | Meaning |
+| --- | --- |
+| `true, nil` | Cancellation confirmed. A repeat within 60 seconds returns the same confirmation without extending the receipt. |
+| `false, nil` | No job or matching receipt remains. The outcome is unknown. |
+| `ErrConflict` | The job is running, dead, or in a different generation. |
+| `ErrOutcomeUnknown` | Redis may have applied the write. Retry with the same ID and generation only if you still want to cancel a subsequent retry of that generation. |
+
+Check errors with `errors.Is`. Cancellation removes the job from `Inspect` and starts the configured deduplication window. An equivalent enqueue during that window returns the original ID without scheduling new work.
+
+With the example worker stopped, use the ID from the previous example. Run the command twice to see the receipt in action.
+
+```sh
+go run ./examples/email cancel mail JOB_ID 1
+```
+
+Upgrade workers before enabling cancellation. `w.Stats().Canceled` counts only leased deliveries for which this worker verified a matching revocation. Canceling a ready job uses `LREM` to scan the FIFO list up to that ID. Frequent cancellations in long ready queues can delay other Redis operations.
 
 ## Operating a queue
 

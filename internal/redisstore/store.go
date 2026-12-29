@@ -18,7 +18,7 @@ import (
 //go:embed lua/*.lua
 var scripts embed.FS
 
-func script(name string) *redis.Script {
+func script(parts ...string) *redis.Script {
 	read := func(file string) string {
 		b, err := scripts.ReadFile("lua/" + file + ".lua")
 		if err != nil {
@@ -26,7 +26,11 @@ func script(name string) *redis.Script {
 		}
 		return string(b)
 	}
-	return redis.NewScript(read("common") + "\n" + read(name))
+	source := read("common")
+	for _, part := range parts {
+		source += "\n" + read(part)
+	}
+	return redis.NewScript(source)
 }
 
 var (
@@ -36,6 +40,8 @@ var (
 	renewScript   = script("renew")
 	settleScript  = script("settle")
 	statsScript   = script("stats")
+	inspectScript = script("job", "inspect")
+	cancelScript  = script("job", "cancel")
 	deadScript    = script("dead")
 	resolveScript = script("resolve")
 )

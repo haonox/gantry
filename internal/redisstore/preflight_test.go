@@ -78,6 +78,7 @@ func TestPreflightRejectsWrongTypeBeforeWrites(t *testing.T) {
 	})
 	probe("stats", s.keys, func() error { _, err := s.Stats(ctx); return err })
 	probe("claim", s.keys, func() error { _, err := s.Claim(ctx, time.Minute); return err })
+	probe("cancel", s.cancelKeys("j", 1), func() error { _, err := s.Cancel(ctx, "j", 1); return err })
 	d := take(t, s)
 	probe("start", []string{s.prefix + "leasedIndex", s.prefix + "runningIndex"}, func() error { _, err := s.Start(ctx, d.Credential); return err })
 	start(t, s, d, 1)

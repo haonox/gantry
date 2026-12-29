@@ -40,6 +40,9 @@ func (s *runtimeStore) Poll(ctx context.Context, lease time.Duration, _ protocol
 		Timeout:    time.Minute, SafeUntil: protocol.SafeDeadline(time.Now(), lease),
 	}}}, nil
 }
+func (s *runtimeStore) Revoked(context.Context, protocol.Credential) (bool, error) {
+	return false, nil
+}
 func (s *runtimeStore) Start(context.Context, protocol.Credential) (int, error) { return 1, nil }
 func (s *runtimeStore) RenewBatch(_ context.Context, b []protocol.Credential, _ time.Duration) ([]bool, error) {
 	if s.renew != nil {
